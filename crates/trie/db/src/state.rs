@@ -402,7 +402,7 @@ mod tests {
         let sparse = create_test_provider_factory();
         let base = HashedPostState::default().with_accounts(
             std::iter::once(B256::ZERO)
-                .chain((0..12).map(|depth| {
+                .chain((0..32).map(|depth| {
                     let mut key = B256::ZERO;
                     key[depth / 2] = if depth % 2 == 0 { 0x10 } else { 0x01 };
                     key
@@ -436,6 +436,33 @@ mod tests {
             Default::default(),
         );
         let mut carry = SparseStateRootCarry::with_max_bytes(1024 * 1024);
+        assert!(carry
+            .calculate(
+                &parent,
+                1,
+                &change,
+                |targets| {
+                    let mut proof = proofs.multiproof(targets)?;
+                    // Each response reveals one authenticated level of a 33-node path.
+                    proof.account_proofs.sort_unstable_by_key(|node| node.path.len());
+                    proof.account_proofs.truncate(1);
+                    Ok(proof)
+                },
+                |_| unreachable!(),
+            )
+            .is_none());
+        assert_eq!(carry.stats().proof_requests, 32);
+        assert_eq!(carry.stats().miss_heavy_fallbacks, 1);
+        assert_eq!(carry.stats().cap_fallbacks, 0);
+        assert_eq!(carry.stats().proof_fallbacks, 0);
+        let child = SealedHeader::seal_slow(Header {
+            parent_hash: parent.hash(),
+            number: 1,
+            state_root: root,
+            ..Default::default()
+        });
+        assert!(!carry.promote(&child, 1));
+        let mut reveal = 2;
         let candidate = carry
             .calculate(
                 &parent,
@@ -443,16 +470,16 @@ mod tests {
                 &change,
                 |targets| {
                     let mut proof = proofs.multiproof(targets)?;
-                    // Expose one authenticated level at a time to exercise the retry limit.
                     proof.account_proofs.sort_unstable_by_key(|node| node.path.len());
-                    proof.account_proofs.truncate(1);
+                    proof.account_proofs.truncate(reveal);
+                    reveal = 1;
                     Ok(proof)
                 },
                 |_| unreachable!(),
             )
             .expect("the deep account path fits within the proof round limit");
         drop(proofs);
-        assert!(carry.stats().proof_requests > 8);
+        assert_eq!(carry.stats().proof_requests, 64);
         assert_eq!(candidate.state_root, root);
         reference_writer.write_hashed_state(&sorted)?;
         reference_writer.write_trie_updates_sorted(&updates.into_sorted())?;
@@ -461,6 +488,132 @@ mod tests {
         reference_writer.commit()?;
         candidate_writer.commit()?;
         assert_persisted_tries_equal(reference.provider()?.tx_ref(), sparse.provider()?.tx_ref())?;
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_carry_batches_large_warm_account_and_storage_proofs(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        type Adapter = crate::PackedKeyAdapter;
+        let reference = create_test_provider_factory();
+        let sparse = create_test_provider_factory();
+        let contract = B256::ZERO;
+        let keys: Vec<_> = (0u8..96).map(|index| keccak256([index])).collect();
+        let account = |nonce| Some(Account { nonce, ..Default::default() });
+        let state = |nonce| {
+            HashedPostState::default()
+                .with_accounts(keys.iter().map(|&key| (key, account(nonce))))
+                .with_storages([(
+                    contract,
+                    HashedStorage::from_iter(keys.iter().map(|&slot| (slot, U256::from(nonce)))),
+                )])
+        };
+        let mut base = state(1);
+        base.accounts.insert(contract, account(1));
+        let base = base.into_sorted();
+        let mut root = EMPTY_ROOT_HASH;
+        for factory in [&reference, &sparse] {
+            factory.set_storage_settings_cache(StorageSettings::v2());
+            let writer = factory.provider_rw()?;
+            let (base_root, updates) =
+                reference_root_and_updates::<Adapter>(writer.tx_ref(), &base)?;
+            root = base_root;
+            writer.write_hashed_state(&base)?;
+            writer.write_trie_updates_sorted(&updates.into_sorted())?;
+            writer.commit()?;
+        }
+        let mut parent = SealedHeader::seal_slow(Header { state_root: root, ..Default::default() });
+        let mut carry = SparseStateRootCarry::with_max_bytes(16 * 1024 * 1024);
+        let mut fragmented_carry = SparseStateRootCarry::with_max_bytes(16 * 1024 * 1024);
+        for (index, change) in
+            [HashedPostState::default().with_accounts([(contract, account(2))]), state(3), state(4)]
+                .into_iter()
+                .enumerate()
+        {
+            let sorted = change.clone_into_sorted();
+            let reference_writer = reference.provider_rw()?;
+            let candidate_writer = sparse.provider_rw()?;
+            let (root, updates) =
+                reference_root_and_updates::<Adapter>(reference_writer.tx_ref(), &sorted)?;
+            let mut proofs = MultiProofCalculator::new(
+                DatabaseTrieCursorFactory::<_, Adapter>::new(candidate_writer.tx_ref()),
+                DatabaseHashedCursorFactory::new(candidate_writer.tx_ref()),
+                Default::default(),
+                Default::default(),
+            );
+            let mut batches = Vec::new();
+            let candidate = carry.calculate(
+                &parent,
+                1,
+                &change,
+                |targets| {
+                    let slots =
+                        targets.storage_targets.get(&contract).map_or(&[][..], Vec::as_slice);
+                    assert_eq!(targets.storage_targets.len(), usize::from(!slots.is_empty()));
+                    for batch in [targets.account_targets.as_slice(), slots] {
+                        assert!(batch.windows(2).all(|pair| pair[0].key() < pair[1].key()));
+                    }
+                    batches.push((targets.account_targets.len(), slots.len()));
+                    Ok(proofs.multiproof(targets)?)
+                },
+                |_| unreachable!(),
+            );
+            assert_eq!(carry.stats().miss_heavy_fallbacks, 0);
+            let candidate = candidate.expect("sparse carry completes the block");
+            assert_eq!(candidate.warm, index != 0);
+            match index {
+                0 => assert_eq!(batches, [(1, 0)]),
+                1 => {
+                    assert_eq!(batches.len(), 2);
+                    let [(accounts, 0), (0, slots)] = batches.as_slice() else {
+                        panic!("expected one account and one storage batch, got {batches:?}");
+                    };
+                    assert!(*accounts > 64);
+                    assert_eq!(*slots, keys.len());
+                }
+                _ => assert!(batches.is_empty()),
+            }
+            // Compare the raw sparse updates against revealing the same paths in smaller batches.
+            let fragmented = fragmented_carry
+                .calculate(
+                    &parent,
+                    1,
+                    &change,
+                    |mut targets| {
+                        targets.account_targets.truncate(32);
+                        if let Some(slots) = targets.storage_targets.get_mut(&contract) {
+                            slots.truncate(32);
+                        }
+                        Ok(proofs.multiproof(targets)?)
+                    },
+                    |_| unreachable!(),
+                )
+                .expect("sparse carry completes the block with fragmented proofs");
+            drop(proofs);
+            assert_eq!(candidate.updates, fragmented.updates);
+            assert_eq!(candidate.state_root, fragmented.state_root);
+            assert_eq!(candidate.state_root, root);
+            reference_writer.write_hashed_state(&sorted)?;
+            reference_writer.write_trie_updates_sorted(&updates.into_sorted())?;
+            candidate_writer.write_hashed_state(&sorted)?;
+            candidate_writer.write_trie_updates_sorted(&candidate.updates.into_sorted())?;
+            // The reference walk can rewrite unchanged rows. Compare the encoded result.
+            assert_persisted_tries_equal(reference_writer.tx_ref(), candidate_writer.tx_ref())?;
+            reference_writer.commit()?;
+            candidate_writer.commit()?;
+
+            let child = SealedHeader::seal_slow(Header {
+                parent_hash: parent.hash(),
+                number: parent.number + 1,
+                state_root: root,
+                ..Default::default()
+            });
+            assert!(carry.promote(&child, 1));
+            assert!(fragmented_carry.promote(&child, 1));
+            parent = child;
+        }
+        assert_eq!(carry.stats().warm_hits, 2);
+        assert_eq!(carry.stats().parent_mismatches, 0);
         Ok(())
     }
 
@@ -520,7 +673,9 @@ mod tests {
         ];
         let mut parent = genesis;
         let mut fork_parent = None;
-        for (index, change) in changes.into_iter().enumerate() {
+        // Advance past the eight-parent window so the first block's fork must be reseeded.
+        let empty_tail = std::iter::repeat_with(HashedPostState::default).take(4);
+        for (index, change) in changes.into_iter().chain(empty_tail).enumerate() {
             let sorted = change.clone_into_sorted();
             let provider = reference.provider_rw()?;
             let candidate = sparse.provider_rw()?;
@@ -557,7 +712,7 @@ mod tests {
                 fork_parent = Some(parent.clone());
             }
         }
-        assert_eq!(carry.stats().warm_hits, 4);
+        assert_eq!(carry.stats().warm_hits, 8);
         assert_eq!(carry.stats().cold_misses, 1);
 
         let fork_parent = fork_parent.unwrap();

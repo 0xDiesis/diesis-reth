@@ -25,7 +25,7 @@ const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
 const BYTES_PER_REVEALED_NODE: usize = 4096;
 const BYTES_PER_INSERTION: usize = 8192;
 const MAX_PROOF_ROUNDS: usize = 32;
-const MAX_RETAINED_PARENTS: usize = 4;
+const MAX_RETAINED_PARENTS: usize = 8;
 const BLIND_TRIE_BYTES: usize = BYTES_PER_REVEALED_NODE * 2;
 
 /// Retains recent authenticated sparse MPT states for a block producer or verifier.
@@ -146,7 +146,6 @@ impl SparseStateRootCarry {
 
         // Charge proof nodes and insertions as they are discovered. Existing-key updates need no
         // insertion reserve, and proof paths can share most of their nodes.
-        let keys = post_state.chunking_length().saturating_add(post_state.storages.len());
         let trie_bytes = entry.map_or(BLIND_TRIE_BYTES, |index| self.retained[index].trie.bytes);
         if trie_bytes > self.max_bytes {
             self.stats.cap_fallbacks += 1;
@@ -174,7 +173,6 @@ impl SparseStateRootCarry {
             max_bytes: self.max_bytes,
             bytes: &mut trie.bytes,
             retained: &mut self.retained,
-            remaining_targets: if warm { (keys / 2).max(64) } else { usize::MAX },
             stats: &mut self.stats,
         };
         let result =
@@ -185,7 +183,7 @@ impl SparseStateRootCarry {
                 self.stats.cap_fallbacks += 1;
                 return None;
             }
-            Err(CarryFallback::MissHeavy) => {
+            Err(CarryFallback::ProofRounds) => {
                 self.stats.miss_heavy_fallbacks += 1;
                 return None;
             }
@@ -246,7 +244,7 @@ pub struct SparseStateRootCarryStats {
     pub parent_mismatches: u64,
     /// Attempts aborted before retaining a trie over the byte budget.
     pub cap_fallbacks: u64,
-    /// Attempts abandoned after too many missing paths.
+    /// Attempts abandoned after reaching the proof round limit with unresolved paths.
     pub miss_heavy_fallbacks: u64,
     /// Attempts abandoned on incomplete, unavailable, or inconsistent proof data.
     pub proof_fallbacks: u64,
@@ -431,7 +429,7 @@ fn apply_child(
 
 enum CarryFallback {
     Budget,
-    MissHeavy,
+    ProofRounds,
     Proof,
 }
 
@@ -440,7 +438,6 @@ struct ProofDriver<'a> {
     max_bytes: usize,
     bytes: &'a mut usize,
     retained: &'a mut VecDeque<RetainedTrie>,
-    remaining_targets: usize,
     stats: &'a mut SparseStateRootCarryStats,
 }
 
@@ -480,42 +477,36 @@ impl ProofDriver<'_> {
                 return Ok(());
             }
             if round == MAX_PROOF_ROUNDS {
-                return Err(CarryFallback::MissHeavy);
+                return Err(CarryFallback::ProofRounds);
             }
-            self.remaining_targets = self
-                .remaining_targets
-                .checked_sub(missing.len())
-                .ok_or(CarryFallback::MissHeavy)?;
             let mut targets: Vec<_> = missing
                 .into_iter()
                 .map(|(key, parent)| ProofV2Target::new(key).with_parent(parent))
                 .collect();
             targets.sort_unstable_by_key(|target| target.key());
-            for batch in targets.chunks(32) {
-                let targets = if let Some(address) = storage_address {
-                    MultiProofTargetsV2 {
-                        storage_targets: B256Map::from_iter([(address, batch.to_vec())]),
-                        ..Default::default()
-                    }
-                } else {
-                    MultiProofTargetsV2 { account_targets: batch.to_vec(), ..Default::default() }
-                };
-                self.stats.proof_requests += 1;
-                let mut proof = (self.multiproof)(targets).map_err(|_| CarryFallback::Proof)?;
-                let mut nodes = if let Some(address) = storage_address {
-                    proof.storage_proofs.remove(&address).ok_or(CarryFallback::Proof)?
-                } else {
-                    proof.account_proofs
-                };
-                if nodes.is_empty() {
-                    return Err(CarryFallback::Proof);
+            let targets = if let Some(address) = storage_address {
+                MultiProofTargetsV2 {
+                    storage_targets: B256Map::from_iter([(address, targets)]),
+                    ..Default::default()
                 }
-                // The proof batch is temporary. Charge its actual nodes before growing the trie.
-                self.charge(nodes.len().saturating_mul(BYTES_PER_REVEALED_NODE))?;
-                trie.reveal_v2_proof_nodes(&mut nodes, true).map_err(|_| CarryFallback::Proof)?;
+            } else {
+                MultiProofTargetsV2 { account_targets: targets, ..Default::default() }
+            };
+            self.stats.proof_requests += 1;
+            let mut proof = (self.multiproof)(targets).map_err(|_| CarryFallback::Proof)?;
+            let mut nodes = if let Some(address) = storage_address {
+                proof.storage_proofs.remove(&address).ok_or(CarryFallback::Proof)?
+            } else {
+                proof.account_proofs
+            };
+            if nodes.is_empty() {
+                return Err(CarryFallback::Proof);
             }
+            // The proof batch is temporary. Charge its actual nodes before growing the trie.
+            self.charge(nodes.len().saturating_mul(BYTES_PER_REVEALED_NODE))?;
+            trie.reveal_v2_proof_nodes(&mut nodes, true).map_err(|_| CarryFallback::Proof)?;
         }
-        Err(CarryFallback::MissHeavy)
+        Err(CarryFallback::ProofRounds)
     }
 }
 
@@ -551,15 +542,14 @@ mod tests {
                 ..Default::default()
             })
         };
-        let mut carry = SparseStateRootCarry::with_max_bytes(5 * BLIND_TRIE_BYTES);
-        for number in 0..3 {
+        let mut carry = SparseStateRootCarry::with_max_bytes(7 * BLIND_TRIE_BYTES);
+        for number in 0..6 {
             carry.retained.push_back(RetainedTrie {
                 identity: StateIdentity::new(&header(number), 1),
                 trie: Arc::new(BoundedTrie::default()),
             });
         }
         let parent = header(1);
-        let other = header(2);
         let change = HashedPostState::default()
             .with_accounts([(B256::ZERO, Some(Account { nonce: 1, ..Default::default() }))]);
         let result = carry.calculate(
@@ -577,6 +567,104 @@ mod tests {
         assert!(result.is_some_and(|result| result.warm));
         assert_eq!(carry.stats().cap_fallbacks, 0);
         let retained: Vec<_> = carry.retained.iter().map(|entry| entry.identity.hash).collect();
-        assert_eq!(retained, [other.hash(), parent.hash()]);
+        assert_eq!(retained, [3, 4, 5, 1].map(|number| header(number).hash()));
+    }
+
+    #[test]
+    fn parent_count_evicts_the_least_recently_used_identity() {
+        let empty = HashedPostState::default();
+        let mut parent =
+            SealedHeader::seal_slow(Header { state_root: EMPTY_ROOT_HASH, ..Default::default() });
+        let mut carry = SparseStateRootCarry::with_max_bytes(1024 * 1024);
+        let mut headers = Vec::new();
+        for number in 1..=8 {
+            let change = HashedPostState::default().with_accounts([(
+                B256::ZERO,
+                Some(Account { nonce: number, ..Default::default() }),
+            )]);
+            let result = carry
+                .calculate(
+                    &parent,
+                    1,
+                    &change,
+                    |_| {
+                        assert_eq!(number, 1);
+                        Ok(DecodedMultiProofV2 {
+                            account_proofs: vec![ProofTrieNodeV2::empty()],
+                            ..Default::default()
+                        })
+                    },
+                    |_| unreachable!(),
+                )
+                .unwrap();
+            assert_eq!(result.warm, number != 1);
+            let child = SealedHeader::seal_slow(Header {
+                number,
+                parent_hash: parent.hash(),
+                state_root: result.state_root,
+                ..Default::default()
+            });
+            assert!(carry.promote(&child, 1));
+            headers.push(child.clone());
+            parent = child;
+        }
+        assert_eq!(carry.retained.len(), 8);
+
+        // Access the oldest parent before promoting a sibling of block 2.
+        let parent = &headers[0];
+        assert!(carry
+            .calculate(parent, 1, &empty, |_| unreachable!(), |_| unreachable!())
+            .is_some_and(|result| result.warm));
+        let sibling = SealedHeader::seal_slow(Header {
+            number: parent.number + 1,
+            parent_hash: parent.hash(),
+            state_root: parent.state_root,
+            ..Default::default()
+        });
+        assert!(carry.promote(&sibling, 1));
+        let retained: Vec<_> = carry.retained.iter().map(|entry| entry.identity.hash).collect();
+        let expected: Vec<_> =
+            headers[2..].iter().chain([parent, &sibling]).map(SealedHeader::hash).collect();
+        assert_eq!(retained, expected);
+    }
+
+    #[test]
+    fn proof_growth_over_budget_clears_pending_candidate() {
+        let parent =
+            SealedHeader::seal_slow(Header { state_root: EMPTY_ROOT_HASH, ..Default::default() });
+        let mut carry = SparseStateRootCarry::with_max_bytes(BLIND_TRIE_BYTES);
+        carry.retained.push_back(RetainedTrie {
+            identity: StateIdentity::new(&parent, 1),
+            trie: Arc::new(BoundedTrie::default()),
+        });
+        assert!(carry
+            .calculate(
+                &parent,
+                1,
+                &HashedPostState::default(),
+                |_| unreachable!(),
+                |_| unreachable!()
+            )
+            .is_some_and(|result| result.warm));
+        assert!(carry.pending.is_some());
+
+        let change = HashedPostState::default()
+            .with_accounts([(B256::ZERO, Some(Account { nonce: 1, ..Default::default() }))]);
+        assert!(carry
+            .calculate(
+                &parent,
+                1,
+                &change,
+                |_| Ok(DecodedMultiProofV2 {
+                    account_proofs: vec![ProofTrieNodeV2::empty()],
+                    ..Default::default()
+                }),
+                |_| unreachable!(),
+            )
+            .is_none());
+        assert_eq!(carry.stats().proof_requests, 1);
+        assert_eq!(carry.stats().cap_fallbacks, 1);
+        assert!(carry.pending.is_none());
+        assert!(carry.retained.is_empty());
     }
 }
