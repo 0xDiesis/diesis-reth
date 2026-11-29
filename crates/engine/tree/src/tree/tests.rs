@@ -236,6 +236,81 @@ async fn admitted_publication_forces_gap_one_persistence_while_session_is_held()
 }
 
 #[tokio::test]
+async fn certified_publications_coalesce_until_a_boundary_flushes_the_range() {
+    let mut harness = TestHarness::new(MAINNET.clone());
+    harness.tree.writer_fence.enable_qualified_for_test();
+    let anchor = *harness.tree.state.tree_state.canonical_head();
+    harness.tree.persistence_state.last_persisted_block = anchor;
+    harness.tree.persistence_state.last_state_trie_persisted_block = anchor;
+    let mut parent = anchor;
+    let mut publications = Vec::new();
+    for _ in 0..2 {
+        let child =
+            harness.block_builder.get_executed_block_with_number(parent.number + 1, parent.hash);
+        let child_id = child.recovered_block().num_hash();
+        let identity = direct_insert_identity(parent, &child);
+        let (insert, inserted) = ExecutedBlockInsertRequest::new_for_test(identity, child);
+        let _ = harness
+            .tree
+            .on_engine_message(FromEngine::Request(
+                EngineApiRequest::InsertExecutedBlockIfCanonical(insert),
+            ))
+            .unwrap();
+        assert_eq!(inserted.await.unwrap(), Ok(ExecutedBlockAdmissionOutcome::Admitted));
+
+        let state = ForkchoiceState {
+            head_block_hash: child_id.hash,
+            safe_block_hash: child_id.hash,
+            finalized_block_hash: child_id.hash,
+        };
+        let handle = harness.writer_fence.clone();
+        let begin = tokio::spawn(async move {
+            handle.begin_deferred_publication(parent, child_id, state).await
+        });
+        let mut publication = drive_writer_fence(&mut harness, begin).await.unwrap();
+        let tagged = tokio::spawn(async move {
+            let result = publication.forkchoice_updated(None).await;
+            assert!(result.unwrap().is_valid());
+            publication
+        });
+        let publication = drive_writer_fence(&mut harness, tagged).await;
+        let defer = tokio::spawn(async move {
+            publication.defer_persistence().await.unwrap();
+            publication
+        });
+        publications.push(drive_writer_fence(&mut harness, defer).await);
+        parent = child_id;
+    }
+
+    let last = publications.pop().unwrap();
+    let early = tokio::spawn(async move { (last.finish_persisted().await, last) });
+    let (result, last) = drive_writer_fence(&mut harness, early).await;
+    assert_eq!(result, Err(WriterFenceError::PublicationMismatch));
+    let first = publications.pop().unwrap();
+    let early = tokio::spawn(async move { first.finish_persisted().await });
+    assert_eq!(
+        drive_writer_fence(&mut harness, early).await,
+        Err(WriterFenceError::Busy { phase: "deferred-publication-persistence" })
+    );
+    let flush = tokio::spawn(async move { last.flush_persistence().await });
+    drive_writer_fence(&mut harness, flush).await.unwrap();
+    harness.tree.advance_persistence().unwrap();
+    let save = harness
+        .action_rx
+        .try_iter()
+        .find_map(|action| match action {
+            PersistenceAction::SaveCertifiedBlocks(input, _) => Some(input),
+            _ => None,
+        })
+        .expect("boundary triggers one certified save");
+    assert_eq!(save.prev_db_tip(), anchor.number);
+    assert_eq!(save.new_db_tip(), parent.number);
+    assert_eq!(save.new_partial_state_trie(), parent.number);
+    assert_eq!(save.persist_rest_blocks().len(), 2);
+    assert_eq!(save.last_block(), parent);
+}
+
+#[tokio::test]
 async fn disconnected_inflight_persistence_faults_release_and_refuses_canonical_admission() {
     let blocks: Vec<_> = TestBlockBuilder::eth().get_executed_blocks(0..2).collect();
     let mut harness = TestHarness::new(MAINNET.clone()).with_blocks(blocks);

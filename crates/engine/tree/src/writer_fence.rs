@@ -11,11 +11,13 @@ use reth_payload_primitives::PayloadTypes;
 #[cfg(unix)]
 use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
 use std::{
+    collections::VecDeque,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     marker::PhantomData,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
 
@@ -27,6 +29,7 @@ const JOURNAL_MAGIC: &[u8; 8] = b"RWFENCE2";
 const JOURNAL_LEN: usize = 8 + 1 + 8 + 8 + 8 + 32 + 32 + 32 + 32 + 32 + 32;
 const RECEIPT_MAGIC: &[u8; 8] = b"RWRCP001";
 const RELEASE_RECEIPT_LEN: usize = 8 + 8 + 8 + 8 + 32 + 32 + 32 + 32 + 32;
+const MAX_DEFERRED_PUBLICATIONS: usize = 16;
 const RECORD_KEY_DOMAIN: &[u8] = b"diesis/reth-writer-fence/record-key/v1";
 
 /// Capacity errors and actor refusals for the canonical writer fence.
@@ -310,6 +313,7 @@ pub(crate) enum WriterFenceCommand<T: PayloadTypes> {
         parent: BlockNumHash,
         child: BlockNumHash,
         forkchoice: ForkchoiceState,
+        deferred: bool,
         response: oneshot::Sender<Result<u64, WriterFenceError>>,
     },
     TaggedForkchoice {
@@ -319,10 +323,21 @@ pub(crate) enum WriterFenceCommand<T: PayloadTypes> {
         payload_attrs: Option<T::PayloadAttributes>,
         response: oneshot::Sender<Result<TreeOutcome<OnForkChoiceUpdated>, WriterFenceError>>,
     },
+    DeferPublication {
+        actor: u64,
+        operation: u64,
+        response: oneshot::Sender<Result<(), WriterFenceError>>,
+    },
+    FlushPublication {
+        actor: u64,
+        operation: u64,
+        response: oneshot::Sender<Result<(), WriterFenceError>>,
+    },
     FinishPublication {
         actor: u64,
         operation: u64,
         child: BlockNumHash,
+        deferred: bool,
         response: oneshot::Sender<Result<(), WriterFenceError>>,
     },
     AcquireRelease {
@@ -406,12 +421,33 @@ impl<T: PayloadTypes> WriterFenceHandle<T> {
         child: BlockNumHash,
         forkchoice: ForkchoiceState,
     ) -> Result<PublicationSession<T>, WriterFenceError> {
+        self.begin_publication_with_persistence(parent, child, forkchoice, false).await
+    }
+
+    /// Reserve a direct certified successor whose persistence can be deferred after VALID.
+    pub async fn begin_deferred_publication(
+        &self,
+        parent: BlockNumHash,
+        child: BlockNumHash,
+        forkchoice: ForkchoiceState,
+    ) -> Result<PublicationSession<T>, WriterFenceError> {
+        self.begin_publication_with_persistence(parent, child, forkchoice, true).await
+    }
+
+    async fn begin_publication_with_persistence(
+        &self,
+        parent: BlockNumHash,
+        child: BlockNumHash,
+        forkchoice: ForkchoiceState,
+        deferred: bool,
+    ) -> Result<PublicationSession<T>, WriterFenceError> {
         let (response, receiver) = oneshot::channel();
         self.send(WriterFenceCommand::BeginPublication {
             actor: self.actor,
             parent,
             child,
             forkchoice,
+            deferred,
             response,
         })?;
         let operation = receiver.await.map_err(|_| WriterFenceError::AcknowledgementDropped)??;
@@ -512,13 +548,51 @@ impl<T: PayloadTypes> PublicationSession<T> {
         Ok(result)
     }
 
+    /// Release the reservation for the next certified successor while this session remains
+    /// responsible for completion after ordered persistence.
+    pub async fn defer_persistence(&self) -> Result<(), WriterFenceError> {
+        let (response, receiver) = oneshot::channel();
+        self.handle.send(WriterFenceCommand::DeferPublication {
+            actor: self.handle.actor,
+            operation: self.operation,
+            response,
+        })?;
+        receiver.await.map_err(|_| WriterFenceError::AcknowledgementDropped)?
+    }
+
+    /// Bypass the coalescing delay through this admitted child.
+    pub async fn flush_persistence(&self) -> Result<(), WriterFenceError> {
+        let (response, receiver) = oneshot::channel();
+        self.handle.send(WriterFenceCommand::FlushPublication {
+            actor: self.handle.actor,
+            operation: self.operation,
+            response,
+        })?;
+        receiver.await.map_err(|_| WriterFenceError::AcknowledgementDropped)?
+    }
+
     /// Finish only after process effects, intent, overlay and parent handoff are complete.
     pub async fn finish(self, child: BlockNumHash) -> Result<(), WriterFenceError> {
+        self.finish_child(child, false).await
+    }
+
+    /// Complete the exact persisted child. A busy persistence response leaves the session
+    /// available to retry once the actor has consumed its persistence acknowledgement.
+    pub async fn finish_persisted(&self) -> Result<(), WriterFenceError> {
+        self.finish_child(self.child, true).await
+    }
+
+    async fn finish_child(
+        &self,
+        child: BlockNumHash,
+        deferred: bool,
+    ) -> Result<(), WriterFenceError> {
         let (response, receiver) = oneshot::channel();
         self.handle.send(WriterFenceCommand::FinishPublication {
             actor: self.handle.actor,
             operation: self.operation,
             child,
+            deferred,
             response,
         })?;
         receiver.await.map_err(|_| WriterFenceError::AcknowledgementDropped)?
@@ -1349,6 +1423,7 @@ pub(crate) enum WriterFencePhase {
         child: BlockNumHash,
         forkchoice: ForkchoiceState,
         admitted: bool,
+        deferred: bool,
     },
     BackfillPending {
         operation: u64,
@@ -1409,12 +1484,46 @@ impl WriterFencePhase {
 }
 
 #[derive(Debug)]
+struct DeferredPublication {
+    operation: u64,
+    child: BlockNumHash,
+    admitted_at: Instant,
+}
+
+#[derive(Debug)]
+struct PublicationBatch {
+    blocks: usize,
+    delay: Duration,
+}
+
+impl PublicationBatch {
+    fn from_env() -> Self {
+        let setting = |key: &str, default, range: std::ops::RangeInclusive<usize>| {
+            std::env::var(key)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .filter(|value| range.contains(value))
+                .unwrap_or(default)
+        };
+        Self {
+            blocks: setting("DIESIS_RETH_PERSIST_BATCH_BLOCKS", 4, 1..=4),
+            delay: Duration::from_millis(
+                setting("DIESIS_RETH_PERSIST_FLUSH_MS", 250, 1..=250) as u64
+            ),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct WriterFenceState {
     actor: u64,
     next_operation: u64,
     phase: WriterFencePhase,
     journal: ReleaseFenceJournal,
     qualified_mode: bool,
+    deferred: VecDeque<DeferredPublication>,
+    flush_through: u64,
+    batch: PublicationBatch,
     _not_sendable_capability: PhantomData<*mut ()>,
 }
 
@@ -1431,6 +1540,9 @@ impl WriterFenceState {
             phase: WriterFencePhase::BootClosed,
             journal: bootstrap.journal,
             qualified_mode: true,
+            deferred: VecDeque::new(),
+            flush_through: 0,
+            batch: PublicationBatch::from_env(),
             _not_sendable_capability: PhantomData,
         }
     }
@@ -1472,7 +1584,9 @@ impl WriterFenceState {
 
     pub(crate) const fn admitted_publication_child(&self) -> Option<BlockNumHash> {
         match self.phase {
-            WriterFencePhase::Publication { child, admitted: true, .. } => Some(child),
+            WriterFencePhase::Publication { child, admitted: true, deferred: false, .. } => {
+                Some(child)
+            }
             _ => None,
         }
     }
@@ -1481,14 +1595,109 @@ impl WriterFenceState {
         matches!(self.phase, WriterFencePhase::Idle)
     }
 
-    pub(crate) const fn untagged_forkchoice_allowed(&self) -> bool {
+    pub(crate) fn untagged_forkchoice_allowed(&self) -> bool {
         !self.qualified_mode && self.new_payload_allowed()
     }
 
-    pub(crate) const fn new_payload_allowed(&self) -> bool {
-        matches!(self.phase, WriterFencePhase::Idle) ||
+    pub(crate) fn new_payload_allowed(&self) -> bool {
+        (matches!(self.phase, WriterFencePhase::Idle) && self.deferred.is_empty()) ||
             (!self.qualified_mode &&
                 matches!(self.phase, WriterFencePhase::BackfillActive { .. }))
+    }
+
+    pub(crate) fn has_deferred_publications(&self) -> bool {
+        !self.deferred.is_empty() ||
+            matches!(self.phase, WriterFencePhase::Publication { deferred: true, .. })
+    }
+
+    pub(crate) fn deferred_save_deadline(&self, persisted: u64) -> Option<Instant> {
+        self.deferred
+            .iter()
+            .find(|entry| entry.child.number > persisted)
+            .map(|entry| entry.admitted_at + self.batch.delay)
+    }
+
+    pub(crate) fn shutdown_save_through(&self, persisted: u64, head: u64) -> u64 {
+        head.min(persisted.saturating_add(self.batch.blocks as u64))
+    }
+
+    pub(crate) fn deferred_save_through(&self, persisted: u64) -> Option<u64> {
+        let deadline = self.deferred_save_deadline(persisted)?;
+        let latest = self.deferred.back()?.child.number;
+        let batch_end = persisted.saturating_add(self.batch.blocks as u64);
+        (latest >= batch_end || self.flush_through > persisted || Instant::now() >= deadline)
+            .then_some(latest.min(batch_end))
+    }
+
+    pub(crate) fn defer_publication(
+        &mut self,
+        actor: u64,
+        operation: u64,
+    ) -> Result<(), WriterFenceError> {
+        self.ensure_actor(actor)?;
+        let WriterFencePhase::Publication {
+            operation: active,
+            child,
+            admitted: true,
+            deferred: true,
+            ..
+        } = self.phase
+        else {
+            return Err(WriterFenceError::InvalidTransition { phase: self.phase.name() })
+        };
+        if active != operation {
+            return Err(WriterFenceError::StaleCapability)
+        }
+        self.deferred.push_back(DeferredPublication {
+            operation,
+            child,
+            admitted_at: Instant::now(),
+        });
+        self.phase = WriterFencePhase::Idle;
+        Ok(())
+    }
+
+    pub(crate) fn flush_publication(
+        &mut self,
+        actor: u64,
+        operation: u64,
+    ) -> Result<(), WriterFenceError> {
+        self.ensure_actor(actor)?;
+        let target = self
+            .deferred
+            .iter()
+            .find(|entry| entry.operation == operation)
+            .ok_or(WriterFenceError::StaleCapability)?;
+        self.flush_through = self.flush_through.max(target.child.number);
+        Ok(())
+    }
+
+    pub(crate) fn authorize_deferred_completion(
+        &self,
+        actor: u64,
+        operation: u64,
+        child: BlockNumHash,
+    ) -> Result<(), WriterFenceError> {
+        self.ensure_actor(actor)?;
+        if !self.ordinary_persistence_allowed() {
+            return Err(WriterFenceError::Busy { phase: self.phase.name() });
+        }
+        if self
+            .deferred
+            .front()
+            .is_some_and(|front| front.operation == operation && front.child == child)
+        {
+            Ok(())
+        } else {
+            Err(WriterFenceError::PublicationMismatch)
+        }
+    }
+
+    pub(crate) fn complete_deferred_publication(&mut self) {
+        self.deferred.pop_front();
+        if self.deferred.is_empty() {
+            self.flush_through = 0;
+        }
     }
 
     fn operation(&mut self) -> Result<u64, WriterFenceError> {
@@ -1522,6 +1731,9 @@ impl WriterFenceState {
 
     pub(crate) fn ensure_release_replay_ready(&self, actor: u64) -> Result<(), WriterFenceError> {
         self.ensure_actor(actor)?;
+        if !self.deferred.is_empty() {
+            return Err(WriterFenceError::Busy { phase: "deferred-publications" })
+        }
         if !self.qualified_mode {
             return Err(WriterFenceError::RecoveryFenced);
         }
@@ -1539,6 +1751,29 @@ impl WriterFenceState {
         forkchoice: ForkchoiceState,
         actual: BlockNumHash,
     ) -> Result<u64, WriterFenceError> {
+        self.begin_publication_with_persistence(actor, parent, child, forkchoice, actual, false)
+    }
+
+    pub(crate) fn begin_deferred_publication(
+        &mut self,
+        actor: u64,
+        parent: BlockNumHash,
+        child: BlockNumHash,
+        forkchoice: ForkchoiceState,
+        actual: BlockNumHash,
+    ) -> Result<u64, WriterFenceError> {
+        self.begin_publication_with_persistence(actor, parent, child, forkchoice, actual, true)
+    }
+
+    fn begin_publication_with_persistence(
+        &mut self,
+        actor: u64,
+        parent: BlockNumHash,
+        child: BlockNumHash,
+        forkchoice: ForkchoiceState,
+        actual: BlockNumHash,
+        deferred: bool,
+    ) -> Result<u64, WriterFenceError> {
         self.ensure_actor(actor)?;
         if !self.qualified_mode {
             return Err(WriterFenceError::RecoveryFenced);
@@ -1555,9 +1790,29 @@ impl WriterFenceState {
         if forkchoice.head_block_hash != child.hash {
             return Err(WriterFenceError::PublicationMismatch);
         }
+        if deferred {
+            if parent.number.checked_add(1) != Some(child.number) ||
+                forkchoice.safe_block_hash != child.hash ||
+                forkchoice.finalized_block_hash != child.hash ||
+                self.deferred.back().is_some_and(|entry| entry.child != parent)
+            {
+                return Err(WriterFenceError::PublicationMismatch)
+            }
+            if self.deferred.len() >= MAX_DEFERRED_PUBLICATIONS {
+                return Err(WriterFenceError::Busy { phase: "deferred-publication-capacity" })
+            }
+        } else if !self.deferred.is_empty() {
+            return Err(WriterFenceError::Busy { phase: "deferred-publications" })
+        }
         let operation = self.operation()?;
-        self.phase =
-            WriterFencePhase::Publication { operation, parent, child, forkchoice, admitted: false };
+        self.phase = WriterFencePhase::Publication {
+            operation,
+            parent,
+            child,
+            forkchoice,
+            admitted: false,
+            deferred,
+        };
         Ok(operation)
     }
 
@@ -1594,6 +1849,7 @@ impl WriterFenceState {
                 child,
                 forkchoice,
                 admitted: false,
+                ..
             } if active == operation && forkchoice == state => Ok((parent, child)),
             WriterFencePhase::Publication { .. } => Err(WriterFenceError::PublicationMismatch),
             _ => Err(WriterFenceError::InvalidTransition { phase: self.phase.name() }),
@@ -1631,6 +1887,7 @@ impl WriterFenceState {
                 operation: active,
                 child: reserved,
                 admitted: true,
+                deferred: false,
                 ..
             } if active == operation && reserved == child && actual == child => {
                 self.phase = WriterFencePhase::Idle;
@@ -1647,6 +1904,10 @@ impl WriterFenceState {
         actual: BlockNumHash,
     ) -> Result<u64, WriterFenceError> {
         self.ensure_actor(actor)?;
+        if let Some(last) = self.deferred.back() {
+            self.flush_through = last.child.number;
+            return Err(WriterFenceError::Busy { phase: "deferred-publications" })
+        }
         if !self.qualified_mode {
             return Err(WriterFenceError::RecoveryFenced);
         }
@@ -1952,6 +2213,9 @@ impl WriterFenceState {
 
     pub(crate) fn reserve_backfill(&mut self, actor: u64) -> Result<u64, WriterFenceError> {
         self.ensure_actor(actor)?;
+        if !self.deferred.is_empty() {
+            return Err(WriterFenceError::Busy { phase: "deferred-publications" })
+        }
         if !matches!(self.phase, WriterFencePhase::BootClosed | WriterFencePhase::Idle) {
             return Err(WriterFenceError::Busy { phase: self.phase.name() });
         }

@@ -5,7 +5,7 @@ use crate::{
         DirectInsertBlockIdentity, DownloadRequest, EngineApiEvent, EngineApiKind,
         EngineApiRequest, ExecutedBlockAdmissionOutcome, ExecutedBlockInsertError, FromEngine,
     },
-    persistence::PersistenceHandle,
+    persistence::{PersistenceAction, PersistenceHandle},
     tree::{error::InsertPayloadError, payload_validator::TreeCtx},
     writer_fence::{
         production_writer_fence, ReleaseBinding, ReleaseFenceReceipt, WriterFenceBootstrap,
@@ -39,12 +39,13 @@ use reth_primitives_traits::{
     FastInstant as Instant, NodePrimitives, RecoveredBlock, SealedBlock, SealedHeader,
 };
 use reth_provider::{
-    BalProvider, BlockExecutionOutput, BlockExecutionResult, BlockReader, ChangeSetReader,
-    DatabaseProviderFactory, ProviderError, PruneCheckpointReader, SaveBlocksInput,
-    StageCheckpointReader, StateProviderFactory, StateReader, StorageChangeSetReader,
+    providers::LatestStateProviderRef, BalProvider, BlockExecutionOutput, BlockExecutionResult,
+    BlockNumReader, BlockReader, ChangeSetReader, DatabaseProviderFactory, HeaderProvider,
+    ProviderError, PruneCheckpointReader, SaveBlocksInput, StageCheckpointReader,
+    StateProviderFactory, StateReader, StateRootProvider, StorageChangeSetReader,
     StorageSettingsCache, TransactionVariant,
 };
-use reth_stages_api::ControlFlow;
+use reth_stages_api::{ControlFlow, StageId};
 use reth_storage_overlay::OverlayManager;
 use reth_tasks::{spawn_os_thread, utils::increase_thread_priority};
 use reth_trie::{HashedPostState, KeccakKeyHasher, SortedTrieData};
@@ -707,7 +708,7 @@ where
                         return None
                     }
                 }
-                LoopEvent::PayloadBuildFinished => {}
+                LoopEvent::PayloadBuildFinished | LoopEvent::PublicationFlushDue => {}
                 LoopEvent::WriterFence(request) => {
                     if let Err(fatal) = self.on_writer_fence_request(request) {
                         error!(target: "engine::tree", %fatal, "writer-fence request caused fatal tree error");
@@ -806,6 +807,10 @@ where
             }
         } else {
             // No persistence in progress - wait on an incoming message or payload job completion.
+            let flush_timer = self
+                .writer_fence
+                .deferred_save_deadline(self.persistence_state.last_persisted_block.number)
+                .map_or_else(crossbeam_channel::never, crossbeam_channel::at);
             crossbeam_channel::select_biased! {
                 recv(self.writer_fence_incoming) -> request => match request {
                     Ok(request) => LoopEvent::WriterFence(request),
@@ -815,6 +820,7 @@ where
                     Ok(()) => LoopEvent::PayloadBuildFinished,
                     Err(_) => LoopEvent::Disconnected,
                 },
+                recv(flush_timer) -> _ => LoopEvent::PublicationFlushDue,
                 recv(self.incoming) -> msg => match msg {
                     Ok(m) => LoopEvent::EngineMessage(m),
                     Err(_) => LoopEvent::Disconnected,
@@ -832,7 +838,9 @@ where
         &mut self,
         mut blocks: Vec<SealedBlockWithAccessList<N::Block>>,
     ) -> Result<Option<TreeEvent>, InsertBlockFatalError> {
-        if !matches!(self.writer_fence.phase(), WriterFencePhase::Idle) {
+        if !self.writer_fence.new_payload_allowed() ||
+            !matches!(self.writer_fence.phase(), WriterFencePhase::Idle)
+        {
             debug!(target: "engine::tree", phase=self.writer_fence.phase().name(), "refusing downloaded blocks while canonical writer is reserved");
             return Ok(None)
         }
@@ -1583,13 +1591,31 @@ where
     /// Helper method to save blocks and set the persistence state. This ensures we keep track of
     /// the current persistence action while we're saving blocks.
     fn persist_blocks(&mut self, input: SaveBlocksInput<N>) {
+        self.persist_range(input, false);
+    }
+
+    fn persist_range(&mut self, input: SaveBlocksInput<N>, certified: bool) {
         let highest_num_hash = input.last_block();
         debug!(target: "engine::tree", count=input.persist_rest_blocks().len(), blocks = ?input.persist_rest_blocks().iter().map(|block| block.recovered_block().num_hash()).collect::<Vec<_>>(), "Persisting blocks");
 
         let (tx, rx) = crossbeam_channel::bounded(1);
-        let _ = self.persistence.save_blocks(input, tx);
+        let _ = if certified {
+            self.persistence.send_action(PersistenceAction::SaveCertifiedBlocks(input, tx))
+        } else {
+            self.persistence.save_blocks(input, tx)
+        };
 
         self.persistence_state.start_save(highest_num_hash, rx);
+    }
+
+    fn unwind_persisted_reorg(&mut self, new_tip_num: u64) -> Result<(), AdvancePersistenceError> {
+        if self.writer_fence.has_deferred_publications() {
+            return Err(AdvancePersistenceError::CertifiedDiskDivergence {
+                common_ancestor: new_tip_num,
+            })
+        }
+        self.remove_blocks(new_tip_num);
+        Ok(())
     }
 
     /// Triggers new persistence actions if no persistence task is currently in progress.
@@ -1603,10 +1629,18 @@ where
         if !self.persistence_state.in_progress() {
             let payload_build_active = self.payload_builds.is_active();
             if let Some(new_tip_num) = self.find_disk_reorg()? {
-                self.remove_blocks(new_tip_num)
+                self.unwind_persisted_reorg(new_tip_num)?
             } else if self.writer_fence.admitted_publication_child().is_some() {
                 if let Some(input) = self.get_save_blocks_input(PersistTarget::Head) {
                     self.persist_blocks(input);
+                }
+            } else if self.writer_fence.has_deferred_publications() {
+                let persisted = self.persistence_state.last_persisted_block.number;
+                if let Some(through) = self.writer_fence.deferred_save_through(persisted) &&
+                    let Some(input) =
+                        self.get_save_blocks_input(PersistTarget::Certified(through))
+                {
+                    self.persist_range(input, true);
                 }
             } else if self.backfill_sync_state.is_pending_revalidation() &&
                 !payload_build_active &&
@@ -1642,18 +1676,61 @@ where
             // reorged away from. Unwind that stale disk branch before building a head-targeted
             // save.
             if let Some(new_tip_num) = self.find_disk_reorg()? {
-                self.remove_blocks(new_tip_num);
+                self.unwind_persisted_reorg(new_tip_num)?;
                 continue
             }
 
-            let Some(input) = self.get_save_blocks_input(PersistTarget::Head) else {
+            let deferred = self.writer_fence.has_deferred_publications();
+            let target = if deferred {
+                let persisted = self.persistence_state.last_persisted_block.number;
+                let head = self.state.tree_state.canonical_block_number();
+                PersistTarget::Certified(self.writer_fence.shutdown_save_through(persisted, head))
+            } else {
+                PersistTarget::Head
+            };
+            let Some(input) = self.get_save_blocks_input(target) else {
                 debug!(target: "engine::tree", "persistence complete, signaling termination");
                 return Ok(())
             };
 
             debug!(target: "engine::tree", count = input.persist_rest_blocks().len(), "persisting remaining blocks before shutdown");
-            self.persist_blocks(input);
+            self.persist_range(input, deferred);
         }
+    }
+
+    fn drain_certified_shutdown(&mut self) -> Result<(), AdvancePersistenceError> {
+        ::metrics::counter!("diesis_mpt_async_persist_boundary_drains_total", "reason" => "shutdown")
+            .increment(1);
+        let started = Instant::now();
+        let head = *self.state.tree_state.canonical_head();
+        let expected = self
+            .sealed_header_by_hash(head.hash)?
+            .ok_or(ProviderError::HeaderNotFound(head.number.into()))?;
+        self.persist_until_complete()?;
+        let db = self.provider.database_provider_ro()?;
+        let trie = db.get_stage_checkpoint(StageId::Finish)?.map(|finish| {
+            finish
+                .finish_stage_checkpoint()
+                .and_then(|checkpoint| checkpoint.partial_state_trie())
+                .unwrap_or(finish.block_number)
+        });
+        let actual = db
+            .sealed_header(head.number)?
+            .ok_or(ProviderError::HeaderNotFound(head.number.into()))?;
+        if self.persistence_state.last_persisted_block != head ||
+            self.persistence_state.last_state_trie_persisted_block != head ||
+            db.best_block_number()? != head.number ||
+            trie != Some(head.number) ||
+            actual.num_hash() != expected.num_hash() ||
+            actual.state_root() != expected.state_root() ||
+            LatestStateProviderRef::new(&db).state_root(Default::default())? !=
+                expected.state_root()
+        {
+            return Err(AdvancePersistenceError::CertifiedShutdownReadback { head })
+        }
+        ::metrics::histogram!("diesis_mpt_async_persist_drain_ms")
+            .record(started.elapsed().as_secs_f64() * 1_000.0);
+        Ok(())
     }
 
     /// Drain canonical saves for release acquisition without selecting an unwind. A completion
@@ -1898,6 +1975,37 @@ where
         Ok(())
     }
 
+    fn finish_deferred_publication(
+        &mut self,
+        actor: u64,
+        operation: u64,
+        child: BlockNumHash,
+    ) -> Result<(), WriterFenceError> {
+        self.writer_fence.authorize_deferred_completion(actor, operation, child)?;
+        if self.persistence_state.last_persisted_block.number < child.number ||
+            self.persistence_state.last_state_trie_persisted_block.number < child.number
+        {
+            return Err(WriterFenceError::Busy { phase: "deferred-publication-persistence" })
+        }
+        let header = self
+            .provider
+            .database_provider_ro()
+            .and_then(|db| db.sealed_header(child.number))
+            .map_err(|error| WriterFenceError::Provider { message: error.to_string() })?
+            .ok_or(WriterFenceError::UnknownPublicationTarget { target: child })?;
+        let actual = header.num_hash();
+        if actual != child {
+            return Err(WriterFenceError::HeadMismatch { expected: child, actual })
+        }
+        self.writer_fence.complete_deferred_publication();
+        if !self.writer_fence.has_deferred_publications() {
+            self.persistence
+                .prune_confirmed_prefix(child.number)
+                .map_err(|error| WriterFenceError::Persistence { message: error.to_string() })?;
+        }
+        Ok(())
+    }
+
     fn exact_provider_head(&self) -> Result<BlockNumHash, WriterFenceError> {
         let number = self
             .provider
@@ -2009,10 +2117,23 @@ where
     ) -> Result<(), InsertBlockFatalError> {
         let mut fatal_error = None;
         match request.into_command() {
-            WriterFenceCommand::BeginPublication { actor, parent, child, forkchoice, response } => {
+            WriterFenceCommand::BeginPublication {
+                actor,
+                parent,
+                child,
+                forkchoice,
+                deferred,
+                response,
+            } => {
                 let actual = *self.state.tree_state.canonical_head();
                 let result = self.validate_publication_target(parent, child).and_then(|()| {
-                    self.writer_fence.begin_publication(actor, parent, child, forkchoice, actual)
+                    if deferred {
+                        self.writer_fence
+                            .begin_deferred_publication(actor, parent, child, forkchoice, actual)
+                    } else {
+                        self.writer_fence
+                            .begin_publication(actor, parent, child, forkchoice, actual)
+                    }
                 });
                 let _ = response.send(result);
             }
@@ -2058,10 +2179,26 @@ where
                 });
                 let _ = response.send(result);
             }
-            WriterFenceCommand::FinishPublication { actor, operation, child, response } => {
-                let actual = *self.state.tree_state.canonical_head();
-                let _ = response
-                    .send(self.writer_fence.finish_publication(actor, operation, child, actual));
+            WriterFenceCommand::DeferPublication { actor, operation, response } => {
+                let _ = response.send(self.writer_fence.defer_publication(actor, operation));
+            }
+            WriterFenceCommand::FlushPublication { actor, operation, response } => {
+                let _ = response.send(self.writer_fence.flush_publication(actor, operation));
+            }
+            WriterFenceCommand::FinishPublication {
+                actor,
+                operation,
+                child,
+                deferred,
+                response,
+            } => {
+                let result = if deferred {
+                    self.finish_deferred_publication(actor, operation, child)
+                } else {
+                    let actual = *self.state.tree_state.canonical_head();
+                    self.writer_fence.finish_publication(actor, operation, child, actual)
+                };
+                let _ = response.send(result);
             }
             WriterFenceCommand::AcquireRelease { actor, binding, response } => {
                 let _ = response.send(self.acquire_release_fence(actor, binding));
@@ -2181,8 +2318,13 @@ where
                 FromOrchestrator::Terminate { tx } => {
                     debug!(target: "engine::tree", "received terminate request");
                     trace!(target: "engine::tree", "finishing termination, persisting remaining blocks");
-                    // The journal must survive shutdown in any phase that has reserved the writer.
-                    if self.writer_fence.ordinary_persistence_allowed() &&
+                    // The SQLite suffix survives until the author archives and acknowledges
+                    // each child. A clean Engine shutdown still verifies its durable projection.
+                    if self.writer_fence.has_deferred_publications() &&
+                        self.writer_fence.ordinary_persistence_allowed()
+                    {
+                        self.drain_certified_shutdown().map_err(ProviderError::other)?;
+                    } else if self.writer_fence.ordinary_persistence_allowed() &&
                         let Err(err) = self.persist_until_complete()
                     {
                         error!(target: "engine::tree", %err, "Termination failed");
@@ -2193,7 +2335,9 @@ where
             FromEngine::Request(request) => {
                 match request {
                     EngineApiRequest::InsertExecutedBlock(payload) => {
-                        if !matches!(self.writer_fence.phase(), WriterFencePhase::Idle) {
+                        if !matches!(self.writer_fence.phase(), WriterFencePhase::Idle) ||
+                            self.writer_fence.has_deferred_publications()
+                        {
                             debug!(target: "engine::tree", phase=self.writer_fence.phase().name(), "refusing built payload insertion while canonical writer is reserved");
                             return Ok(ops::ControlFlow::Continue(()))
                         }
@@ -2916,6 +3060,7 @@ where
 
         let (new_db_tip, new_partial_state_trie) = match target {
             PersistTarget::Head => (canonical_head_number, canonical_head_number),
+            PersistTarget::Certified(through) => (through, through),
             PersistTarget::Persisted => {
                 // Catch-up persistence is the transition into pipeline sync, so it deliberately
                 // runs while backfill is pending and bypasses the normal threshold gates.
@@ -3016,7 +3161,7 @@ where
         // state.
         if let Some(remove_above) = self.find_disk_reorg()? {
             if self.writer_fence.ordinary_persistence_allowed() {
-                self.remove_blocks(remove_above);
+                self.unwind_persisted_reorg(remove_above).map_err(ProviderError::other)?;
             }
             return Ok(())
         }
@@ -4361,6 +4506,7 @@ where
     },
     /// The last active payload job has finished, so suppressed persistence may resume.
     PayloadBuildFinished,
+    PublicationFlushDue,
     /// A channel was disconnected.
     Disconnected,
 }
@@ -4451,6 +4597,8 @@ pub enum InsertPayloadOk {
 /// Target for block persistence.
 #[derive(Debug, Clone, Copy)]
 enum PersistTarget {
+    /// Length-bounded certified prefix, writing the database and trie together.
+    Certified(u64),
     /// Persist up to `canonical_head - memory_block_buffer_target`.
     Threshold,
     /// Persist all blocks up to and including the canonical head.

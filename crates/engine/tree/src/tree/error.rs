@@ -20,6 +20,18 @@ pub enum AdvancePersistenceError {
     /// State/trie catch-up could not construct an input despite split persistence frontiers.
     #[error("state/trie catch-up input unavailable while persistence frontiers are split")]
     StateTrieCatchupUnavailable,
+    /// A disk unwind would cross the certified persistence boundary.
+    #[error("certified persistence diverged from disk above block {common_ancestor}")]
+    CertifiedDiskDivergence {
+        /// Last common height reported by the disk comparison.
+        common_ancestor: u64,
+    },
+    /// The deferred certified head failed its final persisted state-trie readback.
+    #[error("certified shutdown persistence differs from {head:?}")]
+    CertifiedShutdownReadback {
+        /// The exact admitted tip that must survive shutdown.
+        head: alloy_eips::BlockNumHash,
+    },
     /// A provider error
     #[error(transparent)]
     Provider(#[from] ProviderError),

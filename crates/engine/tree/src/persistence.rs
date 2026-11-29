@@ -135,19 +135,13 @@ where
                     let _ = sender.send(result);
                 }
                 PersistenceAction::SaveBlocks(input, sender) => {
-                    let new_db_tip = input.new_db_tip();
-                    let db_tip_advanced = input.prev_db_tip() < new_db_tip;
-                    let result = self.on_save_blocks(input)?;
-
-                    let _ = sender.send(result);
-
-                    if db_tip_advanced {
-                        // send new sync metrics based on saved blocks
-                        let _ = self
-                            .sync_metrics_tx
-                            .send(MetricEvent::SyncHeight { height: new_db_tip });
-                        self.maybe_run_pruner(new_db_tip)?;
-                    }
+                    self.save_range(input, sender, true)?;
+                }
+                PersistenceAction::SaveCertifiedBlocks(input, sender) => {
+                    self.save_range(input, sender, false)?;
+                }
+                PersistenceAction::PruneConfirmedPrefix(request) => {
+                    self.maybe_run_pruner(request.number)?;
                 }
                 PersistenceAction::SaveFinalizedBlock(finalized_block) => {
                     self.pending_finalized_block = Some(finalized_block);
@@ -155,6 +149,25 @@ where
                 PersistenceAction::SaveSafeBlock(safe_block) => {
                     self.pending_safe_block = Some(safe_block);
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn save_range(
+        &mut self,
+        input: SaveBlocksInput<N::Primitives>,
+        sender: CrossbeamSender<PersistenceResult>,
+        prune: bool,
+    ) -> Result<(), PersistenceError> {
+        let new_db_tip = input.new_db_tip();
+        let db_tip_advanced = input.prev_db_tip() < new_db_tip;
+        let result = self.on_save_blocks(input)?;
+        let _ = sender.send(result);
+        if db_tip_advanced {
+            let _ = self.sync_metrics_tx.send(MetricEvent::SyncHeight { height: new_db_tip });
+            if prune {
+                self.maybe_run_pruner(new_db_tip)?;
             }
         }
         Ok(())
@@ -465,6 +478,12 @@ pub enum PersistenceAction<N: NodePrimitives = EthPrimitives> {
     /// Advances the block-data and state/trie persistence frontiers described by the input.
     SaveBlocks(SaveBlocksInput<N>, CrossbeamSender<PersistenceResult>),
 
+    /// Save a certified range, keeping its historical state available until independent readback.
+    SaveCertifiedBlocks(SaveBlocksInput<N>, CrossbeamSender<PersistenceResult>),
+
+    /// Resume pruning when the caller has verified the full deferred range.
+    PruneConfirmedPrefix(CertifiedPruneRequest),
+
     /// Removes block data above the given block number from the database.
     ///
     /// This will first update checkpoints from the database, then remove actual block data from
@@ -476,6 +495,12 @@ pub enum PersistenceAction<N: NodePrimitives = EthPrimitives> {
 
     /// Update the persisted safe block on disk
     SaveSafeBlock(u64),
+}
+
+/// Internal proof that the Engine verified the deferred publication through this height.
+#[derive(Debug)]
+pub struct CertifiedPruneRequest {
+    number: u64,
 }
 
 /// Opaque persistence control created only by this crate's engine-owned handle methods.
@@ -511,6 +536,8 @@ impl<N: NodePrimitives> PersistenceAction<N> {
         matches!(
             self,
             Self::SaveBlocks(..) |
+                Self::SaveCertifiedBlocks(..) |
+                Self::PruneConfirmedPrefix(..) |
                 Self::RemoveBlocksAbove(..) |
                 Self::SaveFinalizedBlock(..) |
                 Self::SaveSafeBlock(..)
@@ -586,6 +613,13 @@ impl<T: NodePrimitives> PersistenceHandle<T> {
             return Err(SendError(action));
         }
         self.sender.send(action)
+    }
+
+    pub(crate) fn prune_confirmed_prefix(
+        &self,
+        number: u64,
+    ) -> Result<(), SendError<PersistenceAction<T>>> {
+        self.send_action(PersistenceAction::PruneConfirmedPrefix(CertifiedPruneRequest { number }))
     }
 
     /// Acquire a FIFO persistence barrier for an engine-owned operation.
