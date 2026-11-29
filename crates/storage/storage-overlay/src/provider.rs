@@ -941,6 +941,18 @@ where
         cached.calculator.multiproof(targets)
     }
 
+    fn multiproof_v2_with_nodes(
+        &self,
+        input: TrieInputSorted,
+        targets: MultiProofTargetsV2,
+    ) -> ProviderResult<DecodedMultiProofV2> {
+        let input = self.build_overlay(input, true)?;
+        reth_trie_db::with_adapter!(self.provider(), |A| {
+            let proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(self.provider().tx());
+            proof.overlay_multiproof_v2(input, targets).map_err(ProviderError::from)
+        })
+    }
+
     fn witness(
         &self,
         input: TrieInput,

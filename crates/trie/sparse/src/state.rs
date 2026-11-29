@@ -66,6 +66,23 @@ where
     }
 }
 
+impl<A: Clone, S: Clone> Clone for SparseStateTrie<A, S> {
+    fn clone(&self) -> Self {
+        Self {
+            state: self.state.clone(),
+            storage: StorageTries {
+                tries: self.storage.tries.clone(),
+                default_trie: self.storage.default_trie.clone(),
+                cleared_tries: Vec::new(),
+            },
+            retain_updates: self.retain_updates,
+            deferred_drops: DeferredDrops::default(),
+            #[cfg(feature = "metrics")]
+            metrics: Default::default(),
+        }
+    }
+}
+
 #[cfg(test)]
 impl SparseStateTrie {
     /// Create state trie from state trie.

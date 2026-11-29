@@ -432,6 +432,7 @@ mod tests {
                         (s3, U256::from(3)),
                     ]),
                 )]),
+            HashedPostState::default(),
             HashedPostState::default().with_accounts([(b, account(4))]).with_storages([(
                 a,
                 HashedStorage::from_iter([(s1, U256::ZERO), (s4, U256::ZERO)]),
@@ -486,7 +487,7 @@ mod tests {
                 fork_parent = Some(parent.clone());
             }
         }
-        assert_eq!(carry.stats().warm_hits, 3);
+        assert_eq!(carry.stats().warm_hits, 4);
         assert_eq!(carry.stats().cold_misses, 1);
 
         let fork_parent = fork_parent.unwrap();

@@ -2183,7 +2183,16 @@ where
                 let _ = response.send(self.writer_fence.defer_publication(actor, operation));
             }
             WriterFenceCommand::FlushPublication { actor, operation, response } => {
-                let _ = response.send(self.writer_fence.flush_publication(actor, operation));
+                let result = self.writer_fence.flush_publication(actor, operation).and_then(|()| {
+                    // Wake persistence before acknowledging the request. If a save is already
+                    // in flight, its completion advances the same outstanding flush target.
+                    self.advance_persistence().map_err(|error| {
+                        let message = error.to_string();
+                        fatal_error = Some(ProviderError::other(error));
+                        WriterFenceError::Persistence { message }
+                    })
+                });
+                let _ = response.send(result);
             }
             WriterFenceCommand::FinishPublication {
                 actor,

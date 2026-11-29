@@ -242,6 +242,17 @@ impl<Provider: DBProvider + StorageSettingsCache> StateProofProvider
         })
     }
 
+    fn multiproof_v2_with_nodes(
+        &self,
+        input: TrieInputSorted,
+        targets: MultiProofTargetsV2,
+    ) -> ProviderResult<DecodedMultiProofV2> {
+        reth_trie_db::with_adapter!(self.0, |A| {
+            let proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(self.tx());
+            proof.overlay_multiproof_v2(input, targets).map_err(ProviderError::from)
+        })
+    }
+
     fn witness(
         &self,
         input: TrieInput,

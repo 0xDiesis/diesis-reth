@@ -1,11 +1,12 @@
 use alloc::{boxed::Box, vec::Vec};
 use alloy_primitives::{Address, Bytes, B256, U256};
 use reth_primitives_traits::Account;
-use reth_storage_errors::provider::ProviderResult;
+use reth_storage_errors::provider::{ProviderError, ProviderResult};
 use reth_trie_common::{
     updates::{StorageTrieUpdatesSorted, TrieUpdates, TrieUpdatesSorted},
     AccountProof, DecodedMultiProofV2, ExecutionWitnessMode, HashedPostState, HashedStorage,
     MultiProof, MultiProofTargets, MultiProofTargetsV2, StorageMultiProof, StorageProof, TrieInput,
+    TrieInputSorted,
 };
 
 /// A type that can compute the state root of a given post state.
@@ -176,6 +177,19 @@ pub trait StateProofProvider {
         targets: MultiProofTargetsV2,
         requires_masks: bool,
     ) -> ProviderResult<DecodedMultiProofV2>;
+
+    /// Generate a V2 multiproof at the tip of an exact trie overlay.
+    ///
+    /// The input must supply the hashed state and compatible trie rows, or invalidate every
+    /// changed prefix. Branch masks are required for consumers that generate trie updates.
+    /// Providers that cannot layer proofs return [`ProviderError::UnsupportedProvider`].
+    fn multiproof_v2_with_nodes(
+        &self,
+        _input: TrieInputSorted,
+        _targets: MultiProofTargetsV2,
+    ) -> ProviderResult<DecodedMultiProofV2> {
+        Err(ProviderError::UnsupportedProvider)
+    }
 
     /// Get trie witness for provided state using the given witness generation mode.
     fn witness(

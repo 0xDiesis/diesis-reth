@@ -6,10 +6,11 @@ use reth_trie::{
     hash_address, hash_storage_key,
     hashed_cursor::HashedPostStateCursorFactory,
     proof::{Proof, StorageProof},
+    proof_v2::MultiProofCalculator,
     trie_cursor::InMemoryTrieCursorFactory,
     updates::TrieUpdatesSorted,
-    AccountProof, HashedPostStateSorted, HashedStorage, MultiProof, MultiProofTargets,
-    StorageMultiProof, TrieInput, TrieInputSorted,
+    AccountProof, DecodedMultiProofV2, HashedPostStateSorted, HashedStorage, MultiProof,
+    MultiProofTargets, MultiProofTargetsV2, StorageMultiProof, TrieInput, TrieInputSorted,
 };
 
 /// Extends [`Proof`] with operations specific for working with a database transaction.
@@ -34,6 +35,13 @@ pub trait DatabaseProof<'a> {
         input: TrieInput,
         targets: MultiProofTargets,
     ) -> Result<MultiProof, StateProofError>;
+
+    /// Generates a decoded multiproof from the database and supplied trie overlay.
+    fn overlay_multiproof_v2(
+        &self,
+        input: TrieInputSorted,
+        targets: MultiProofTargetsV2,
+    ) -> Result<DecodedMultiProofV2, StateProofError>;
 }
 
 impl<'a, TX: DbTx, A: TrieTableAdapter> DatabaseProof<'a>
@@ -59,6 +67,20 @@ impl<'a, TX: DbTx, A: TrieTableAdapter> DatabaseProof<'a>
         targets: MultiProofTargets,
     ) -> Result<MultiProof, StateProofError> {
         with_overlay(self, input, |proof| proof.multiproof(targets))
+    }
+
+    fn overlay_multiproof_v2(
+        &self,
+        input: TrieInputSorted,
+        targets: MultiProofTargetsV2,
+    ) -> Result<DecodedMultiProofV2, StateProofError> {
+        MultiProofCalculator::new(
+            InMemoryTrieCursorFactory::new(self.trie_cursor_factory().clone(), &input.nodes),
+            HashedPostStateCursorFactory::new(self.hashed_cursor_factory().clone(), &input.state),
+            input.prefix_sets.freeze(),
+            Default::default(),
+        )
+        .multiproof(targets)
     }
 }
 

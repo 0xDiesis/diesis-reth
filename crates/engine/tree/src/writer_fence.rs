@@ -560,7 +560,8 @@ impl<T: PayloadTypes> PublicationSession<T> {
         receiver.await.map_err(|_| WriterFenceError::AcknowledgementDropped)?
     }
 
-    /// Bypass the coalescing delay through this admitted child.
+    /// Request persistence through this admitted child without the coalescing delay.
+    /// The actor dispatches the save before replying when its writer is idle.
     pub async fn flush_persistence(&self) -> Result<(), WriterFenceError> {
         let (response, receiver) = oneshot::channel();
         self.handle.send(WriterFenceCommand::FlushPublication {
@@ -1566,6 +1567,11 @@ impl WriterFenceState {
         self.qualified_mode = true;
     }
 
+    #[cfg(test)]
+    pub(crate) const fn set_publication_batch_for_test(&mut self, blocks: usize, delay: Duration) {
+        self.batch = PublicationBatch { blocks, delay };
+    }
+
     pub(crate) const fn actor(&self) -> u64 {
         self.actor
     }
@@ -1625,8 +1631,11 @@ impl WriterFenceState {
         let deadline = self.deferred_save_deadline(persisted)?;
         let latest = self.deferred.back()?.child.number;
         let batch_end = persisted.saturating_add(self.batch.blocks as u64);
-        (latest >= batch_end || self.flush_through > persisted || Instant::now() >= deadline)
-            .then_some(latest.min(batch_end))
+        if latest >= batch_end || Instant::now() >= deadline {
+            Some(latest.min(batch_end))
+        } else {
+            (self.flush_through > persisted).then_some(self.flush_through.min(latest))
+        }
     }
 
     pub(crate) fn defer_publication(

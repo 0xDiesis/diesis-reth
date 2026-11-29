@@ -237,8 +237,18 @@ async fn admitted_publication_forces_gap_one_persistence_while_session_is_held()
 
 #[tokio::test]
 async fn certified_publications_coalesce_until_a_boundary_flushes_the_range() {
+    check_certified_boundary_flush(2).await;
+}
+
+#[tokio::test]
+async fn certified_boundary_flush_preserves_newer_deferred_children() {
+    check_certified_boundary_flush(1).await;
+}
+
+async fn check_certified_boundary_flush(child_count: usize) {
     let mut harness = TestHarness::new(MAINNET.clone());
     harness.tree.writer_fence.enable_qualified_for_test();
+    harness.tree.writer_fence.set_publication_batch_for_test(4, Duration::from_secs(60));
     let anchor = *harness.tree.state.tree_state.canonical_head();
     harness.tree.persistence_state.last_persisted_block = anchor;
     harness.tree.persistence_state.last_state_trie_persisted_block = anchor;
@@ -278,23 +288,26 @@ async fn certified_publications_coalesce_until_a_boundary_flushes_the_range() {
             publication.defer_persistence().await.unwrap();
             publication
         });
-        publications.push(drive_writer_fence(&mut harness, defer).await);
+        publications.push((drive_writer_fence(&mut harness, defer).await, child_id));
         parent = child_id;
     }
 
-    let last = publications.pop().unwrap();
+    let (last, last_id) = publications.pop().unwrap();
     let early = tokio::spawn(async move { (last.finish_persisted().await, last) });
     let (result, last) = drive_writer_fence(&mut harness, early).await;
     assert_eq!(result, Err(WriterFenceError::PublicationMismatch));
-    let first = publications.pop().unwrap();
-    let early = tokio::spawn(async move { first.finish_persisted().await });
-    assert_eq!(
-        drive_writer_fence(&mut harness, early).await,
-        Err(WriterFenceError::Busy { phase: "deferred-publication-persistence" })
-    );
-    let flush = tokio::spawn(async move { last.flush_persistence().await });
-    drive_writer_fence(&mut harness, flush).await.unwrap();
+    let (first, first_id) = publications.pop().unwrap();
+    let early = tokio::spawn(async move { (first.finish_persisted().await, first) });
+    let (result, first) = drive_writer_fence(&mut harness, early).await;
+    assert_eq!(result, Err(WriterFenceError::Busy { phase: "deferred-publication-persistence" }));
     harness.tree.advance_persistence().unwrap();
+    assert!(!harness
+        .action_rx
+        .try_iter()
+        .any(|action| matches!(action, PersistenceAction::SaveCertifiedBlocks(..))));
+    let (publication, tip) = if child_count == 1 { (first, first_id) } else { (last, last_id) };
+    let flush = tokio::spawn(async move { publication.flush_persistence().await });
+    drive_writer_fence(&mut harness, flush).await.unwrap();
     let save = harness
         .action_rx
         .try_iter()
@@ -304,10 +317,10 @@ async fn certified_publications_coalesce_until_a_boundary_flushes_the_range() {
         })
         .expect("boundary triggers one certified save");
     assert_eq!(save.prev_db_tip(), anchor.number);
-    assert_eq!(save.new_db_tip(), parent.number);
-    assert_eq!(save.new_partial_state_trie(), parent.number);
-    assert_eq!(save.persist_rest_blocks().len(), 2);
-    assert_eq!(save.last_block(), parent);
+    assert_eq!(save.new_db_tip(), tip.number);
+    assert_eq!(save.new_partial_state_trie(), tip.number);
+    assert_eq!(save.persist_rest_blocks().len(), child_count);
+    assert_eq!(save.last_block(), tip);
 }
 
 #[tokio::test]
