@@ -5,7 +5,7 @@ use core::borrow::Borrow;
 use core::cell::Cell;
 
 #[cfg(feature = "std")]
-use std::thread_local;
+use std::{boxed::Box, thread_local, vec};
 
 /// Trait for hashing keys in state.
 pub trait KeyHasher: Default + Clone + Send + Sync + 'static {
@@ -83,13 +83,15 @@ pub fn key_hash_cache_stats() -> KeyHashCacheStats {
 
 #[cfg(feature = "std")]
 thread_local! {
-    static ADDRESS_HASHES: KeyHashCache<20, { 1 << 14 }> = const { KeyHashCache::new() };
-    static STORAGE_KEY_HASHES: KeyHashCache<32, { 1 << 16 }> = const { KeyHashCache::new() };
+    static ADDRESS_HASHES: KeyHashCache<20, { 1 << 14 }> = KeyHashCache::new();
+    static STORAGE_KEY_HASHES: KeyHashCache<32, { 1 << 16 }> = KeyHashCache::new();
 }
 
 #[cfg(feature = "std")]
 struct KeyHashCache<const N: usize, const CAPACITY: usize> {
-    entries: [Cell<KeyHashEntry<N>>; CAPACITY],
+    // Heap-allocate the direct-mapped table so `.tbss` stays tiny and never overflows
+    // small glibc pthread stacks (e.g. 2 MiB Tokio worker threads).
+    entries: Box<[Cell<KeyHashEntry<N>>]>,
     hits: Cell<u64>,
     misses: Cell<u64>,
 }
@@ -104,14 +106,11 @@ struct KeyHashEntry<const N: usize> {
 
 #[cfg(feature = "std")]
 impl<const N: usize, const CAPACITY: usize> KeyHashCache<N, CAPACITY> {
-    const fn new() -> Self {
-        Self {
-            entries: [const {
-                Cell::new(KeyHashEntry { key: [0; N], hash: B256::ZERO, occupied: false })
-            }; CAPACITY],
-            hits: Cell::new(0),
-            misses: Cell::new(0),
-        }
+    fn new() -> Self {
+        let empty = KeyHashEntry { key: [0; N], hash: B256::ZERO, occupied: false };
+        let entries =
+            (0..CAPACITY).map(|_| Cell::new(empty)).collect::<vec::Vec<_>>().into_boxed_slice();
+        Self { entries, hits: Cell::new(0), misses: Cell::new(0) }
     }
 
     #[inline]
@@ -196,5 +195,26 @@ mod tests {
         }
         assert_eq!(cache.hits.get(), 1);
         assert_eq!(cache.misses.get(), 3);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn key_hash_cache_stays_heap_allocated_on_small_thread_stacks() {
+        assert!(core::mem::size_of::<KeyHashCache<32, { 1 << 16 }>>() <= 64);
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                assert_eq!(
+                    hash_address(Address::repeat_byte(0x11)),
+                    keccak256(Address::repeat_byte(0x11))
+                );
+                assert_eq!(
+                    hash_storage_key(B256::repeat_byte(0x22)),
+                    keccak256(B256::repeat_byte(0x22))
+                );
+            })
+            .expect("spawn small-stack thread")
+            .join()
+            .expect("small-stack thread should not overflow TLS");
     }
 }
