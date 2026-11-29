@@ -1,4 +1,5 @@
 use crate::{
+    hash_address, hash_storage_key,
     hashed_cursor::{HashedCursorFactory, HashedStorageCursor},
     node_iter::{TrieElement, TrieNodeIter},
     prefix_set::{PrefixSetMut, TriePrefixSetsMut},
@@ -7,7 +8,6 @@ use crate::{
     HashBuilder, Nibbles, TRIE_ACCOUNT_RLP_MAX_SIZE,
 };
 use alloy_primitives::{
-    keccak256,
     map::{B256Map, B256Set, HashSet},
     Address, B256,
 };
@@ -104,8 +104,8 @@ where
     ) -> Result<AccountProof, StateProofError> {
         Ok(self
             .multiproof(MultiProofTargets::from_iter([(
-                keccak256(address),
-                slots.iter().map(keccak256).collect(),
+                hash_address(address),
+                slots.iter().copied().map(hash_storage_key).collect(),
             )]))?
             .account_proof(address, slots)?)
     }
@@ -215,7 +215,7 @@ pub struct StorageProof<T, H, K = AddedRemovedKeys> {
 impl<T, H> StorageProof<T, H> {
     /// Create a new [`StorageProof`] instance.
     pub fn new(t: T, h: H, address: Address) -> Self {
-        Self::new_hashed(t, h, keccak256(address))
+        Self::new_hashed(t, h, hash_address(address))
     }
 
     /// Create a new [`StorageProof`] instance with hashed address.
@@ -275,7 +275,7 @@ where
         self,
         slot: B256,
     ) -> Result<reth_trie_common::StorageProof, StateProofError> {
-        let targets = HashSet::from_iter([keccak256(slot)]);
+        let targets = HashSet::from_iter([hash_storage_key(slot)]);
         Ok(self.storage_multiproof(targets)?.storage_proof(slot)?)
     }
 

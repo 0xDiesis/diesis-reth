@@ -1,5 +1,5 @@
 use crate::{DatabaseHashedCursorFactory, DatabaseTrieCursorFactory};
-use alloy_primitives::{keccak256, map::B256Map, Address, BlockNumber, B256};
+use alloy_primitives::{map::B256Map, Address, BlockNumber, B256};
 use reth_db_api::{
     models::{AccountBeforeTx, BlockNumberAddress},
     transaction::DbTx,
@@ -8,9 +8,9 @@ use reth_execution_errors::StateRootError;
 use reth_storage_api::{ChangeSetReader, DBProvider, StorageChangeSetReader, StorageSettingsCache};
 use reth_storage_errors::provider::ProviderError;
 use reth_trie::{
-    hashed_cursor::HashedPostStateCursorFactory, trie_cursor::InMemoryTrieCursorFactory,
-    updates::TrieUpdates, HashedPostStateSorted, HashedStorageSorted, StateRoot, StateRootProgress,
-    TrieInputSorted,
+    hash_address, hash_storage_key, hashed_cursor::HashedPostStateCursorFactory,
+    trie_cursor::InMemoryTrieCursorFactory, updates::TrieUpdates, HashedPostStateSorted,
+    HashedStorageSorted, StateRoot, StateRootProgress, TrieInputSorted,
 };
 use std::{
     collections::HashSet,
@@ -295,7 +295,7 @@ impl DatabaseHashedPostState for HashedPostStateSorted {
         for entry in provider.account_changesets_range(start..end)? {
             let (_, AccountBeforeTx { address, info }) = entry;
             if seen_accounts.insert(address) {
-                accounts.push((keccak256(address), info));
+                accounts.push((hash_address(address), info));
             }
         }
         accounts.sort_unstable_by_key(|(hash, _)| *hash);
@@ -317,7 +317,7 @@ impl DatabaseHashedPostState for HashedPostStateSorted {
                     let hashed_address = match last_address {
                         Some((last, hashed)) if last == address => hashed,
                         _ => {
-                            let hashed = keccak256(address);
+                            let hashed = hash_address(address);
                             last_address = Some((address, hashed));
                             hashed
                         }
@@ -325,7 +325,7 @@ impl DatabaseHashedPostState for HashedPostStateSorted {
                     storages
                         .entry(hashed_address)
                         .or_default()
-                        .push((keccak256(storage.key), storage.value));
+                        .push((hash_storage_key(storage.key), storage.value));
                 }
             }
         }
@@ -346,22 +346,27 @@ impl DatabaseHashedPostState for HashedPostStateSorted {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_consensus::Header;
     use alloy_primitives::{hex, keccak256, map::HashMap, Address, B256, U256};
     use evm2::evm::AccountInfo;
     use reth_db_api::{
+        cursor::DbCursorRO,
         models::{AccountBeforeTx, BlockNumberAddress, StorageBeforeTx, StorageSettings},
         tables,
         transaction::DbTxMut,
     };
     use reth_execution_errors::StateRootError;
-    use reth_primitives_traits::{Account, StorageEntry};
+    use reth_primitives_traits::{Account, SealedHeader, StorageEntry};
     use reth_provider::{
-        test_utils::create_test_provider_factory, StaticFileProviderFactory, StaticFileSegment,
-        StaticFileWriter,
+        test_utils::create_test_provider_factory, StateWriter, StaticFileProviderFactory,
+        StaticFileSegment, StaticFileWriter, TrieWriter,
     };
     use reth_storage_api::StorageSettingsCache;
     use reth_trie::{
-        HashedPostState, HashedPostStateSorted, HashedStorage, KeccakKeyHasher, StateRoot,
+        proof_v2::MultiProofCalculator,
+        trie_cursor::{TrieCursorFactory, TrieCursorIter},
+        HashedPostState, HashedPostStateSorted, HashedStorage, KeccakKeyHasher,
+        SparseStateRootCarry, SparseStateRootResult, StateRoot, EMPTY_ROOT_HASH,
     };
     use reth_trie_common::bundle_state::BundleState;
 
@@ -377,6 +382,256 @@ mod tests {
             >;
             S::overlay_root(tx, sorted)
         })
+    }
+
+    #[test]
+    fn sparse_carry_matches_legacy_trie_rows() -> Result<(), Box<dyn std::error::Error>> {
+        check_sparse_carry::<crate::LegacyKeyAdapter>(StorageSettings::v1())
+    }
+
+    #[test]
+    fn sparse_carry_matches_packed_trie_rows() -> Result<(), Box<dyn std::error::Error>> {
+        check_sparse_carry::<crate::PackedKeyAdapter>(StorageSettings::v2())
+    }
+
+    fn check_sparse_carry<A: crate::TrieTableAdapter>(
+        settings: StorageSettings,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let reference = create_test_provider_factory();
+        let sparse = create_test_provider_factory();
+        let fork = create_test_provider_factory();
+        let fork_reference = create_test_provider_factory();
+        for factory in [&reference, &sparse, &fork_reference, &fork] {
+            factory.set_storage_settings_cache(settings);
+        }
+        let mut carry = SparseStateRootCarry::with_max_bytes(96 * 1024 * 1024);
+        let genesis =
+            SealedHeader::seal_slow(Header { state_root: EMPTY_ROOT_HASH, ..Default::default() });
+        let address = |first, last| {
+            let mut key = B256::with_last_byte(last);
+            key[0] = first;
+            key
+        };
+        let account =
+            |nonce| Some(Account { nonce, balance: U256::from(10), ..Default::default() });
+        let a = address(0x10, 1);
+        let b = address(0x10, 2);
+        let c = address(0xf0, 3);
+        let s1 = address(0x20, 1);
+        let s2 = address(0x20, 2);
+        let s3 = address(0x60, 3);
+        let s4 = address(0x90, 4);
+        let changes = [
+            HashedPostState::default()
+                .with_accounts([(a, account(1)), (b, account(2)), (c, account(3))])
+                .with_storages([(
+                    a,
+                    HashedStorage::from_iter([
+                        (s1, U256::ONE),
+                        (s2, U256::from(2)),
+                        (s3, U256::from(3)),
+                    ]),
+                )]),
+            HashedPostState::default().with_accounts([(b, account(4))]).with_storages([(
+                a,
+                HashedStorage::from_iter([(s1, U256::ZERO), (s4, U256::ZERO)]),
+            )]),
+            HashedPostState::default().with_accounts([(a, None)]).with_storages([(
+                a,
+                HashedStorage::from_iter([(s2, U256::ZERO), (s3, U256::ZERO)]),
+            )]),
+            HashedPostState::default()
+                .with_accounts([(a, account(5)), (c, account(6))])
+                .with_storages([(
+                    a,
+                    HashedStorage::from_iter([(s1, U256::from(5)), (s2, U256::ONE)]),
+                )]),
+        ];
+        let mut parent = genesis;
+        let mut fork_parent = None;
+        for (index, change) in changes.into_iter().enumerate() {
+            let sorted = change.clone_into_sorted();
+            let provider = reference.provider_rw()?;
+            let candidate = sparse.provider_rw()?;
+            let (root, reference_updates) =
+                reference_root_and_updates::<A>(provider.tx_ref(), &sorted)?;
+            let result = sparse_attempt::<A>(&mut carry, &parent, 1, &change, candidate.tx_ref())?;
+            assert_eq!(result.state_root, root, "block {}", parent.number + 1);
+            assert_eq!(result.warm, index != 0);
+
+            let reference_updates = reference_updates.into_sorted();
+            provider.write_hashed_state(&sorted)?;
+            provider.write_trie_updates_sorted(&reference_updates)?;
+            candidate.write_hashed_state(&sorted)?;
+            candidate.write_trie_updates_sorted(&result.updates.into_sorted())?;
+            assert_persisted_tries_equal(provider.tx_ref(), candidate.tx_ref())?;
+            provider.commit()?;
+            candidate.commit()?;
+            let child = SealedHeader::seal_slow(Header {
+                parent_hash: parent.hash(),
+                number: parent.number + 1,
+                state_root: root,
+                ..Default::default()
+            });
+            assert!(carry.promote(&child, 1));
+            parent = child;
+
+            if index == 0 {
+                for factory in [&fork, &fork_reference] {
+                    let fork_writer = factory.provider_rw()?;
+                    fork_writer.write_hashed_state(&sorted)?;
+                    fork_writer.write_trie_updates_sorted(&reference_updates)?;
+                    fork_writer.commit()?;
+                }
+                fork_parent = Some(parent.clone());
+            }
+        }
+        assert_eq!(carry.stats().warm_hits, 3);
+        assert_eq!(carry.stats().cold_misses, 1);
+
+        let fork_parent = fork_parent.unwrap();
+        let fork_view = fork.provider_rw()?;
+        let fork_reference_view = fork_reference.provider_rw()?;
+        let fork_change = HashedPostState::default().with_accounts([(a, account(15))]);
+        let sorted = fork_change.clone_into_sorted();
+        let (fork_root, fork_updates) =
+            reference_root_and_updates::<A>(fork_reference_view.tx_ref(), &sorted)?;
+        let fork_result =
+            sparse_attempt::<A>(&mut carry, &fork_parent, 1, &fork_change, fork_view.tx_ref())?;
+        assert_eq!(fork_result.state_root, fork_root);
+        assert!(!fork_result.warm);
+        fork_reference_view.write_hashed_state(&sorted)?;
+        fork_reference_view.write_trie_updates_sorted(&fork_updates.into_sorted())?;
+        fork_view.write_hashed_state(&sorted)?;
+        fork_view.write_trie_updates_sorted(&fork_result.updates.into_sorted())?;
+        assert_persisted_tries_equal(fork_reference_view.tx_ref(), fork_view.tx_ref())?;
+        fork_reference_view.commit()?;
+        fork_view.commit()?;
+        assert_eq!(carry.stats().parent_mismatches, 1);
+        let fork_child = SealedHeader::seal_slow(Header {
+            parent_hash: fork_parent.hash(),
+            number: fork_parent.number + 1,
+            state_root: fork_root,
+            ..Default::default()
+        });
+        assert!(carry.promote(&fork_child, 1));
+
+        // The fork was seeded with only the account path for `a`, so this block needs new
+        // account and storage proofs from the exact retained parent.
+        let warm_change = HashedPostState::default()
+            .with_accounts([(c, account(16))])
+            .with_storages([(a, HashedStorage::from_iter([(s3, U256::from(17))]))]);
+        let sorted = warm_change.clone_into_sorted();
+        let fork_view = fork.provider_rw()?;
+        let fork_reference_view = fork_reference.provider_rw()?;
+        let (warm_root, warm_updates) =
+            reference_root_and_updates::<A>(fork_reference_view.tx_ref(), &sorted)?;
+        let previous_proofs = carry.stats().proof_requests;
+        let warm_result =
+            sparse_attempt::<A>(&mut carry, &fork_child, 1, &warm_change, fork_view.tx_ref())?;
+        assert!(warm_result.warm);
+        assert_eq!(warm_result.state_root, warm_root);
+        assert!(carry.stats().proof_requests >= previous_proofs + 2);
+        fork_reference_view.write_hashed_state(&sorted)?;
+        fork_reference_view.write_trie_updates_sorted(&warm_updates.into_sorted())?;
+        fork_view.write_hashed_state(&sorted)?;
+        fork_view.write_trie_updates_sorted(&warm_result.updates.into_sorted())?;
+        assert_persisted_tries_equal(fork_reference_view.tx_ref(), fork_view.tx_ref())?;
+        assert!(!carry.promote(&parent, 1));
+
+        let view = sparse.provider()?;
+        let mut capped = SparseStateRootCarry::with_max_bytes(1024);
+        assert!(capped
+            .calculate(&parent, 1, &fork_change, |_| unreachable!(), |_| unreachable!())
+            .is_none());
+        assert_eq!(capped.stats().cap_fallbacks, 1);
+        let reseeded = sparse_attempt::<A>(&mut carry, &parent, 1, &fork_change, view.tx_ref())?;
+        let child = SealedHeader::seal_slow(Header {
+            parent_hash: parent.hash(),
+            number: parent.number + 1,
+            state_root: reseeded.state_root,
+            ..Default::default()
+        });
+        assert!(carry.promote(&child, 1));
+        // The same header hash and root must still miss after a generation change.
+        assert!(carry
+            .calculate(
+                &child,
+                2,
+                &HashedPostState::default(),
+                |_| unreachable!(),
+                |_| unreachable!()
+            )
+            .is_some_and(|result| !result.warm));
+        assert_eq!(carry.stats().parent_mismatches, 2);
+        carry.clear();
+        assert!(!carry.promote(&child, 2));
+        Ok(())
+    }
+
+    fn reference_root_and_updates<A: crate::TrieTableAdapter>(
+        tx: &impl DbTx,
+        state: &HashedPostStateSorted,
+    ) -> Result<(B256, TrieUpdates), StateRootError> {
+        StateRoot::<DatabaseTrieCursorFactory<_, A>, _>::overlay_root_with_updates(tx, state)
+    }
+
+    fn sparse_attempt<A: crate::TrieTableAdapter>(
+        carry: &mut SparseStateRootCarry,
+        parent: &SealedHeader<Header>,
+        generation: u64,
+        state: &HashedPostState,
+        tx: &impl DbTx,
+    ) -> Result<SparseStateRootResult, Box<dyn std::error::Error>> {
+        let trie = DatabaseTrieCursorFactory::<_, A>::new(tx);
+        let mut proofs = MultiProofCalculator::new(
+            &trie,
+            DatabaseHashedCursorFactory::new(tx),
+            Default::default(),
+            Default::default(),
+        );
+        carry
+            .calculate(
+                parent,
+                generation,
+                state,
+                |targets| Ok(proofs.multiproof(targets)?),
+                |address| {
+                    let mut cursor = trie.storage_trie_cursor(address)?;
+                    TrieCursorIter::new(&mut cursor).map(|entry| Ok(entry?.0)).collect()
+                },
+            )
+            .ok_or_else(|| {
+                std::io::Error::other(format!("sparse attempt fell back: {:?}", carry.stats()))
+                    .into()
+            })
+    }
+
+    fn assert_persisted_tries_equal(
+        reference: &impl DbTx,
+        sparse: &impl DbTx,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            reference
+                .cursor_read::<tables::RawTable<tables::AccountsTrie>>()?
+                .walk(None)?
+                .collect::<Result<Vec<_>, _>>()?,
+            sparse
+                .cursor_read::<tables::RawTable<tables::AccountsTrie>>()?
+                .walk(None)?
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+        assert_eq!(
+            reference
+                .cursor_dup_read::<tables::RawDupSort<tables::StoragesTrie>>()?
+                .walk(None)?
+                .collect::<Result<Vec<_>, _>>()?,
+            sparse
+                .cursor_dup_read::<tables::RawDupSort<tables::StoragesTrie>>()?
+                .walk(None)?
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+        Ok(())
     }
 
     /// Overlay root calculation works with sorted state.

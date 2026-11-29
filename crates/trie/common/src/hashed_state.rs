@@ -1,12 +1,12 @@
 use crate::{
     bundle_state::BundleAccount,
+    hash_storage_key,
     prefix_set::{PrefixSetMut, TriePrefixSetsMut},
     utils::{extend_sorted_vec, kway_merge_disjoint_sorted, kway_merge_sorted},
     KeyHasher, MultiProofTargets, Nibbles,
 };
 use alloc::{borrow::Cow, vec::Vec};
 use alloy_primitives::{
-    keccak256,
     map::{hash_map, B256Map, HashMap, HashSet},
     Address, B256, U256,
 };
@@ -46,14 +46,12 @@ impl HashedPostState {
         state
             .into_iter()
             .map(|(address, account)| {
-                let hashed_address = KH::hash_key(address);
+                let hashed_address = KH::hash_address(*address);
                 let hashed_account = account.info.as_ref().map(Into::into);
-                let hashed_storage = HashedStorage::from_iter(
-                    account
-                        .storage
-                        .iter()
-                        .map(|(slot, value)| (keccak256(B256::from(*slot)), value.present_value)),
-                );
+                let hashed_storage =
+                    HashedStorage::from_iter(account.storage.iter().map(|(slot, value)| {
+                        (hash_storage_key(B256::from(*slot)), value.present_value)
+                    }));
 
                 (
                     hashed_address,
@@ -372,7 +370,7 @@ impl HashedStorage {
     /// Create new hashed storage from plain storage.
     pub fn from_plain_storage<'a>(storage: impl IntoIterator<Item = (&'a U256, &'a U256)>) -> Self {
         Self::from_iter(
-            storage.into_iter().map(|(key, value)| (keccak256(B256::from(*key)), *value)),
+            storage.into_iter().map(|(key, value)| (hash_storage_key(B256::from(*key)), *value)),
         )
     }
 
@@ -831,7 +829,7 @@ mod tests {
         bundle_state::{AccountStatus, StorageSlot, StorageWithOriginalValues},
         KeccakKeyHasher,
     };
-    use alloy_primitives::Bytes;
+    use alloy_primitives::{keccak256, Bytes};
     use evm2::{bytecode::Bytecode, evm::AccountInfo};
 
     fn bundle_hashed_storage(account: &BundleAccount) -> Option<HashedStorage> {

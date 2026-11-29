@@ -907,6 +907,7 @@ where
         if !ctx.config.use_state_root_task() {
             return Ok(PreparedStateRootJob::new(
                 Box::new(SynchronousStateRootJob {
+                    parent_header: ctx.parent_header.clone(),
                     state_provider_factory: ctx.state_provider_factory,
                 }),
                 None,
@@ -1015,6 +1016,7 @@ where
 
 #[derive(Debug)]
 struct SynchronousStateRootJob<N: NodePrimitives, P> {
+    parent_header: SealedHeader<N::BlockHeader>,
     state_provider_factory: OverlayStateProviderFactory<P, N>,
 }
 
@@ -1036,13 +1038,16 @@ where
 
     fn finish(
         &mut self,
-        _block: &RecoveredBlock<N::Block>,
+        block: &RecoveredBlock<N::Block>,
         _output: Arc<BlockExecutionOutput<N::Receipt>>,
         hashed_state: &LazyHashedPostState,
     ) -> ProviderResult<StateRootJobOutcome> {
         let provider = self.state_provider_factory.database_provider_ro()?;
-        let (state_root, trie_updates) =
-            provider.state_root_with_updates(hashed_state.get().as_ref().clone())?;
+        let (state_root, trie_updates) = provider.state_root_for_sealed_child(
+            &self.parent_header,
+            block.sealed_block().sealed_header(),
+            hashed_state.get().as_ref(),
+        )?;
         Ok(StateRootJobOutcome::new(state_root, Arc::new(trie_updates)))
     }
 }

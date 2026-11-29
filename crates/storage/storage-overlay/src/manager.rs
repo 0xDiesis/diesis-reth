@@ -14,7 +14,7 @@ use crate::{
 };
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{BlockNumber, B256};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use reth_chain_state::{BlockState, ExecutedBlock, PreservedSparseTrie};
 use reth_errors::ProviderResult;
 use reth_ethereum_primitives::EthPrimitives;
@@ -30,7 +30,7 @@ use reth_storage_api::{
 use reth_tasks::WorkerPool;
 use reth_trie::{
     proof_v2::ProofCursorMetrics, updates::TrieUpdatesSorted, HashedPostStateSorted,
-    TrieInputSorted,
+    SparseStateRootCarry, TrieInputSorted,
 };
 use std::{
     fmt,
@@ -57,6 +57,7 @@ struct OverlayManagerInner<N: NodePrimitives> {
     execution_overlays: OverlayCache<ExecutionOverlay>,
     changeset_cache: ChangesetCache,
     preserved_sparse_trie: Mutex<Option<PreservedSparseTrie>>,
+    sparse_root_carry: Mutex<SparseStateRootCarry>,
     #[cfg(feature = "rayon")]
     worker_pool: Option<Arc<WorkerPool>>,
     metrics: StateTrieOverlayMetrics,
@@ -75,6 +76,7 @@ impl<N: NodePrimitives> Default for OverlayManager<N> {
                 execution_overlays: Default::default(),
                 changeset_cache: Default::default(),
                 preserved_sparse_trie: Default::default(),
+                sparse_root_carry: Default::default(),
                 #[cfg(feature = "rayon")]
                 worker_pool: None,
                 metrics: Default::default(),
@@ -108,6 +110,7 @@ impl<N: NodePrimitives> OverlayManager<N> {
                 execution_overlays: Default::default(),
                 changeset_cache: Default::default(),
                 preserved_sparse_trie: Default::default(),
+                sparse_root_carry: Default::default(),
                 worker_pool: Some(worker_pool),
                 metrics: Default::default(),
                 execution_metrics: Default::default(),
@@ -240,6 +243,12 @@ impl<N: NodePrimitives> OverlayManager<N> {
         compute_block_trie_updates(self, provider, block_number)
     }
 
+    pub(crate) fn try_lock_sparse_root_carry(
+        &self,
+    ) -> Option<MutexGuard<'_, SparseStateRootCarry>> {
+        self.inner.sparse_root_carry.try_lock()
+    }
+
     /// Takes the preserved sparse trie if present.
     pub fn take_sparse_trie(&self) -> Option<PreservedSparseTrie> {
         self.inner.preserved_sparse_trie.lock().take()
@@ -253,6 +262,12 @@ impl<N: NodePrimitives> OverlayManager<N> {
     /// Clears any preserved sparse trie state.
     pub fn clear_sparse_trie(&self) {
         *self.inner.preserved_sparse_trie.lock() = None;
+        self.clear_sparse_root_carry();
+    }
+
+    /// Drops the synchronous sparse root carry before unwinding the persisted chain.
+    pub fn clear_sparse_root_carry(&self) {
+        self.inner.sparse_root_carry.lock().clear();
     }
 
     /// Waits until the sparse trie lock becomes available.

@@ -9,6 +9,7 @@ use reth_storage_api::{
 };
 use reth_storage_errors::provider::{ProviderError, ProviderResult};
 use reth_trie::{
+    hash_address, hash_storage_key,
     hashed_cursor::{zero_destroyed_account_storage, HashedPostStateCursorFactory},
     proof::{Proof, StorageProof},
     proof_v2::MultiProofCalculator,
@@ -72,7 +73,7 @@ impl<Provider: DBProvider + StorageSettingsCache> AccountReader
     /// Get basic account information.
     fn basic_account(&self, address: &Address) -> ProviderResult<Option<Account>> {
         if self.0.cached_storage_settings().use_hashed_state() {
-            let hashed_address = alloy_primitives::keccak256(address);
+            let hashed_address = hash_address(address);
             self.tx()
                 .get_by_encoded_key::<tables::HashedAccounts>(&hashed_address)
                 .map_err(Into::into)
@@ -154,11 +155,8 @@ impl<Provider: DBProvider + StorageSettingsCache> StorageRootProvider
     ) -> ProviderResult<B256> {
         reth_trie_db::with_adapter!(self.0, |A| {
             let input = TrieInputSorted::from_state(
-                HashedPostState::from_hashed_storage(
-                    alloy_primitives::keccak256(address),
-                    hashed_storage,
-                )
-                .into_sorted(),
+                HashedPostState::from_hashed_storage(hash_address(address), hashed_storage)
+                    .into_sorted(),
             );
             <DbStorageRoot<'_, _, A>>::overlay_root(self.tx(), address, input)
                 .map_err(|err| ProviderError::Database(err.into()))
@@ -190,11 +188,8 @@ impl<Provider: DBProvider + StorageSettingsCache> StorageRootProvider
     ) -> ProviderResult<StorageMultiProof> {
         reth_trie_db::with_adapter!(self.0, |A| {
             let input = TrieInputSorted::from_state(
-                HashedPostState::from_hashed_storage(
-                    alloy_primitives::keccak256(address),
-                    hashed_storage,
-                )
-                .into_sorted(),
+                HashedPostState::from_hashed_storage(hash_address(address), hashed_storage)
+                    .into_sorted(),
             );
             <DbStorageProof<'_, _, A>>::overlay_storage_multiproof(self.tx(), address, slots, input)
                 .map_err(ProviderError::from)
@@ -305,10 +300,7 @@ impl<Provider: DBProvider + BlockHashReader + StorageSettingsCache> StateProvide
         storage_key: StorageKey,
     ) -> ProviderResult<Option<StorageValue>> {
         if self.0.cached_storage_settings().use_hashed_state() {
-            self.hashed_storage_lookup(
-                alloy_primitives::keccak256(account),
-                alloy_primitives::keccak256(storage_key),
-            )
+            self.hashed_storage_lookup(hash_address(account), hash_storage_key(storage_key))
         } else {
             let mut cursor = self.tx().cursor_dup_read::<tables::PlainStorageState>()?;
             if let Some(entry) = cursor.seek_by_key_subkey(account, storage_key)? &&

@@ -250,6 +250,10 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
         &self.overlay_manager
     }
 
+    pub(crate) fn provides_full_parent(&self, parent: B256) -> bool {
+        self.parent_hash == parent && self.reused_sparse_trie_anchor_hash.is_none()
+    }
+
     /// Appends an executed block to this builder's in-memory parent state.
     pub fn with_appended_block(mut self, block: ExecutedBlock<N>) -> Self {
         debug_assert_eq!(block.recovered_block().parent_hash(), self.parent_hash);

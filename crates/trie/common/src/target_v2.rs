@@ -1,8 +1,8 @@
 //! V2 proof targets and chunking.
 
-use crate::Nibbles;
+use crate::{hash_address, hash_storage_key, Nibbles};
 use alloc::vec::Vec;
-use alloy_primitives::{keccak256, map::B256Map, B256};
+use alloy_primitives::{map::B256Map, B256};
 use evm2::evm::AccountChanges;
 
 /// Target describes a proof target. For every proof target given, a proof calculator will calculate
@@ -141,14 +141,14 @@ impl MultiProofTargetsV2 {
             let storage_slots = changes
                 .storage
                 .changed_slots()
-                .map(|(key, _)| ProofV2Target::new(keccak256(B256::from(*key))))
+                .map(|(key, _)| ProofV2Target::new(hash_storage_key(B256::from(*key))))
                 .collect::<Vec<_>>();
             let info_changed = changes.original != changes.current;
             if !info_changed && storage_slots.is_empty() {
                 continue
             }
 
-            let hashed_address = keccak256(changes.address);
+            let hashed_address = hash_address(changes.address);
             if info_changed {
                 targets.account_targets.push(ProofV2Target::new(hashed_address));
             }
@@ -297,7 +297,7 @@ impl Iterator for ChunkedMultiProofTargetsV2 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_primitives::{Address, U256};
+    use alloy_primitives::{keccak256, Address, U256};
     use evm2::evm::{AccountInfo, StorageOverlay, StorageSlot, Tracked};
 
     fn overlay(slots: &[(u64, u64, u64)]) -> StorageOverlay {

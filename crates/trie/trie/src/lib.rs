@@ -44,6 +44,9 @@ pub mod changesets;
 mod trie;
 pub use trie::{StateRoot, StorageRoot, TrieType};
 
+mod sparse_carry;
+pub use sparse_carry::{SparseStateRootCarry, SparseStateRootCarryStats, SparseStateRootResult};
+
 /// Utilities for state root checkpoint progress.
 mod progress;
 pub use progress::{

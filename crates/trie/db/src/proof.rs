@@ -1,8 +1,9 @@
 use crate::{DatabaseHashedCursorFactory, DatabaseTrieCursorFactory, TrieTableAdapter};
-use alloy_primitives::{keccak256, map::HashMap, Address, B256};
+use alloy_primitives::{map::HashMap, Address, B256};
 use reth_db_api::transaction::DbTx;
 use reth_execution_errors::StateProofError;
 use reth_trie::{
+    hash_address, hash_storage_key,
     hashed_cursor::HashedPostStateCursorFactory,
     proof::{Proof, StorageProof},
     trie_cursor::InMemoryTrieCursorFactory,
@@ -100,7 +101,7 @@ impl<'a, TX: DbTx, A: TrieTableAdapter> DatabaseStorageProof<'a, TX>
         slot: B256,
         storage: HashedStorage,
     ) -> Result<reth_trie::StorageProof, StateProofError> {
-        let hashed_address = keccak256(address);
+        let hashed_address = hash_address(address);
         let prefix_set = storage.construct_prefix_set();
         let state_sorted = HashedPostStateSorted::new(
             Default::default(),
@@ -121,8 +122,8 @@ impl<'a, TX: DbTx, A: TrieTableAdapter> DatabaseStorageProof<'a, TX>
         slots: &[B256],
         mut input: TrieInputSorted,
     ) -> Result<StorageMultiProof, StateProofError> {
-        let hashed_address = keccak256(address);
-        let targets = slots.iter().map(keccak256).collect();
+        let hashed_address = hash_address(address);
+        let targets = slots.iter().copied().map(hash_storage_key).collect();
         StorageProof::new(
             InMemoryTrieCursorFactory::new(
                 DatabaseTrieCursorFactory::<_, A>::new(tx),

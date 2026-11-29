@@ -30,7 +30,6 @@ use alloy_consensus::{
 };
 use alloy_eips::BlockHashOrNumber;
 use alloy_primitives::{
-    keccak256,
     map::{hash_map, AddressSet, B256Map, HashMap},
     Address, BlockHash, BlockNumber, StorageKey, StorageValue, TxHash, TxNumber, B256,
 };
@@ -75,6 +74,7 @@ use reth_storage_errors::provider::{ProviderResult, StaticFileWriterError};
 use reth_storage_overlay::OverlayManager;
 use reth_trie::{
     bundle_state::{PlainStateReverts, PlainStorageChangeset, PlainStorageRevert, StateChangeset},
+    hash_address, hash_storage_key,
     updates::{StorageTrieUpdatesSorted, TrieUpdatesSorted},
     HashedPostStateSorted, SortedTrieData,
 };
@@ -1349,11 +1349,11 @@ impl<TX: DbTx + 'static, N: NodeTypesForProvider> DatabaseProvider<TX, N> {
         self.populate_bundle_state(
             account_changeset,
             storage_changeset,
-            |address| Ok(hashed_accounts_cursor.seek_exact(keccak256(address))?.map(|kv| kv.1)),
+            |address| Ok(hashed_accounts_cursor.seek_exact(hash_address(address))?.map(|kv| kv.1)),
             |address, storage_key| {
-                let hashed_storage_key = keccak256(storage_key);
+                let hashed_storage_key = hash_storage_key(storage_key);
                 Ok(hashed_storage_cursor
-                    .seek_by_key_subkey(keccak256(address), hashed_storage_key)?
+                    .seek_by_key_subkey(hash_address(address), hashed_storage_key)?
                     .filter(|s| s.key == hashed_storage_key)
                     .map(|s| s.value))
             },
@@ -1518,7 +1518,7 @@ impl<TX: DbTx, N: NodeTypes> DatabaseProvider<TX, N> {
 impl<TX: DbTx, N: NodeTypes> AccountReader for DatabaseProvider<TX, N> {
     fn basic_account(&self, address: &Address) -> ProviderResult<Option<Account>> {
         if self.cached_storage_settings().use_hashed_state() {
-            let hashed_address = keccak256(address);
+            let hashed_address = hash_address(address);
             Ok(self.tx.get_by_encoded_key::<tables::HashedAccounts>(&hashed_address)?)
         } else {
             Ok(self.tx.get_by_encoded_key::<tables::PlainAccountState>(address)?)
@@ -1545,7 +1545,7 @@ impl<TX: DbTx + 'static, N: NodeTypes> AccountExtReader for DatabaseProvider<TX,
             Ok(iter
                 .into_iter()
                 .map(|address| {
-                    let hashed_address = keccak256(address);
+                    let hashed_address = hash_address(address);
                     hashed_accounts.seek_exact(hashed_address).map(|a| (address, a.map(|(_, v)| v)))
                 })
                 .collect::<Result<Vec<_>, _>>()?)
@@ -2464,11 +2464,11 @@ impl<TX: DbTx + 'static, N: NodeTypes> StorageReader for DatabaseProvider<TX, N>
             addresses_with_keys
                 .into_iter()
                 .map(|(address, storage)| {
-                    let hashed_address = keccak256(address);
+                    let hashed_address = hash_address(address);
                     storage
                         .into_iter()
                         .map(|key| -> ProviderResult<_> {
-                            let hashed_key = keccak256(key);
+                            let hashed_key = hash_storage_key(key);
                             let value = hashed_storage
                                 .seek_by_key_subkey(hashed_address, hashed_key)?
                                 .filter(|v| v.key == hashed_key)
@@ -2936,7 +2936,7 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypesForProvider> StateWriter
 
             for (address, (old_account, new_account, storage)) in &state {
                 if old_account != new_account {
-                    let hashed_address = keccak256(address);
+                    let hashed_address = hash_address(address);
                     let existing_entry = hashed_accounts_cursor.seek_exact(hashed_address)?;
                     if let Some(account) = old_account {
                         hashed_accounts_cursor.upsert(hashed_address, account)?;
@@ -2946,8 +2946,8 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypesForProvider> StateWriter
                 }
 
                 for (storage_key, (old_storage_value, _new_storage_value)) in storage {
-                    let hashed_address = keccak256(address);
-                    let hashed_storage_key = keccak256(storage_key);
+                    let hashed_address = hash_address(address);
+                    let hashed_storage_key = hash_storage_key(storage_key);
                     let storage_entry =
                         StorageEntry { key: hashed_storage_key, value: *old_storage_value };
                     if hashed_storage_cursor
@@ -3099,7 +3099,7 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypesForProvider> StateWriter
 
             for (address, (old_account, new_account, storage)) in &state {
                 if old_account != new_account {
-                    let hashed_address = keccak256(address);
+                    let hashed_address = hash_address(address);
                     let existing_entry = hashed_accounts_cursor.seek_exact(hashed_address)?;
                     if let Some(account) = old_account {
                         hashed_accounts_cursor.upsert(hashed_address, account)?;
@@ -3109,8 +3109,8 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypesForProvider> StateWriter
                 }
 
                 for (storage_key, (old_storage_value, _new_storage_value)) in storage {
-                    let hashed_address = keccak256(address);
-                    let hashed_storage_key = keccak256(storage_key);
+                    let hashed_address = hash_address(address);
+                    let hashed_storage_key = hash_storage_key(storage_key);
                     let storage_entry =
                         StorageEntry { key: hashed_storage_key, value: *old_storage_value };
                     if hashed_storage_cursor
@@ -3326,7 +3326,7 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypes> HashingWriter for DatabaseProvi
         // changes are applied in the correct order.
         let hashed_accounts = changesets
             .into_iter()
-            .map(|(_, e)| (keccak256(e.address), e.info.clone()))
+            .map(|(_, e)| (hash_address(e.address), e.info.clone()))
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
@@ -3358,8 +3358,10 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypes> HashingWriter for DatabaseProvi
         changesets: impl IntoIterator<Item = (Address, Option<Account>)>,
     ) -> ProviderResult<BTreeMap<B256, Option<Account>>> {
         let mut hashed_accounts_cursor = self.tx.cursor_write::<tables::HashedAccounts>()?;
-        let hashed_accounts =
-            changesets.into_iter().map(|(ad, ac)| (keccak256(ad), ac)).collect::<BTreeMap<_, _>>();
+        let hashed_accounts = changesets
+            .into_iter()
+            .map(|(ad, ac)| (hash_address(ad), ac))
+            .collect::<BTreeMap<_, _>>();
         for (hashed_address, account) in &hashed_accounts {
             if let Some(account) = account {
                 hashed_accounts_cursor.upsert(*hashed_address, account)?;
@@ -3378,8 +3380,8 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypes> HashingWriter for DatabaseProvi
         let mut hashed_storages = changesets
             .into_iter()
             .map(|(BlockNumberAddress((_, address)), storage_entry)| {
-                let hashed_key = keccak256(storage_entry.key);
-                (keccak256(address), hashed_key, storage_entry.value)
+                let hashed_key = hash_storage_key(storage_entry.key);
+                (hash_address(address), hashed_key, storage_entry.value)
             })
             .collect::<Vec<_>>();
         hashed_storages.sort_by_key(|(ha, hk, _)| (*ha, *hk));
@@ -3421,10 +3423,10 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypes> HashingWriter for DatabaseProvi
         let hashed_storages =
             storages.into_iter().fold(BTreeMap::new(), |mut map, (address, storage)| {
                 let storage = storage.into_iter().fold(BTreeMap::new(), |mut map, entry| {
-                    map.insert(keccak256(entry.key), entry.value);
+                    map.insert(hash_storage_key(entry.key), entry.value);
                     map
                 });
-                map.insert(keccak256(address), storage);
+                map.insert(hash_address(address), storage);
                 map
             });
 
@@ -4173,6 +4175,7 @@ mod tests {
     use alloy_consensus::Header;
     use alloy_eips::BlockNumHash;
     use alloy_primitives::{
+        keccak256,
         map::{AddressMap, B256Map},
         U256,
     };

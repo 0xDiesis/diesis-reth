@@ -1,12 +1,12 @@
 use crate::{DatabaseHashedCursorFactory, DatabaseTrieCursorFactory, TrieTableAdapter};
-use alloy_primitives::{keccak256, map::hash_map, Address, BlockNumber, B256};
+use alloy_primitives::{map::hash_map, Address, BlockNumber, B256};
 use reth_db_api::{models::BlockNumberAddress, transaction::DbTx};
 use reth_execution_errors::StorageRootError;
 use reth_storage_api::{BlockNumReader, StorageChangeSetReader};
 use reth_storage_errors::provider::ProviderResult;
 use reth_trie::{
-    hashed_cursor::HashedPostStateCursorFactory, trie_cursor::InMemoryTrieCursorFactory,
-    HashedStorage, StorageRoot, TrieInputSorted,
+    hash_address, hash_storage_key, hashed_cursor::HashedPostStateCursorFactory,
+    trie_cursor::InMemoryTrieCursorFactory, HashedStorage, StorageRoot, TrieInputSorted,
 };
 
 #[cfg(feature = "metrics")]
@@ -48,7 +48,7 @@ where
         provider.storage_changesets_range(from..=tip)?
     {
         if storage_address == address {
-            let hashed_slot = keccak256(storage_change.key);
+            let hashed_slot = hash_storage_key(storage_change.key);
             if let hash_map::Entry::Vacant(entry) = storage.storage.entry(hashed_slot) {
                 entry.insert(storage_change.value);
             }
@@ -88,7 +88,7 @@ impl<'a, TX: DbTx, A: TrieTableAdapter> DatabaseStorageRoot<'a, TX>
         address: Address,
         mut input: TrieInputSorted,
     ) -> Result<B256, StorageRootError> {
-        let hashed_address = keccak256(address);
+        let hashed_address = hash_address(address);
         StorageRoot::new(
             InMemoryTrieCursorFactory::new(
                 DatabaseTrieCursorFactory::<_, A>::new(tx),
@@ -113,7 +113,7 @@ impl<'a, TX: DbTx, A: TrieTableAdapter> DatabaseStorageRoot<'a, TX>
 mod tests {
     use super::*;
     use alloy_consensus::Header;
-    use alloy_primitives::U256;
+    use alloy_primitives::{keccak256, U256};
     use reth_db_api::{
         models::{BlockNumberAddress, StorageBeforeTx, StorageSettings},
         tables,

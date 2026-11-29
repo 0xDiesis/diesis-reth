@@ -1,5 +1,4 @@
 use alloy_primitives::{
-    keccak256,
     map::{B256Map, HashSet},
     Address, BlockNumber, B256,
 };
@@ -13,6 +12,7 @@ use reth_db_api::{
 use reth_storage_api::{ChangeSetReader, DBProvider, StorageChangeSetReader};
 use reth_storage_errors::provider::ProviderError;
 use reth_trie::{
+    hash_address, hash_storage_key,
     prefix_set::{PrefixSetMut, TriePrefixSets},
     Nibbles,
 };
@@ -40,7 +40,7 @@ where
     let mut account_hashed_state_cursor = tx.cursor_read::<tables::HashedAccounts>()?;
 
     for (_, AccountBeforeTx { address, .. }) in account_changesets {
-        let hashed_address = keccak256(address);
+        let hashed_address = hash_address(address);
         account_prefix_set.insert(Nibbles::unpack(hashed_address));
 
         if account_hashed_state_cursor.seek_exact(hashed_address)?.is_none() {
@@ -58,7 +58,7 @@ where
         let hashed_address = match last_address {
             Some((last, hashed)) if last == address => hashed,
             _ => {
-                let hashed = keccak256(address);
+                let hashed = hash_address(address);
                 account_prefix_set.insert(Nibbles::unpack(hashed));
                 last_address = Some((address, hashed));
                 hashed
@@ -67,7 +67,7 @@ where
         storage_prefix_sets
             .entry(hashed_address)
             .or_default()
-            .insert(Nibbles::unpack(keccak256(storage_entry.key)));
+            .insert(Nibbles::unpack(hash_storage_key(storage_entry.key)));
     }
 
     Ok(TriePrefixSets {

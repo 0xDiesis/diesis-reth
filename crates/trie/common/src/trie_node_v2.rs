@@ -116,6 +116,25 @@ pub enum TrieNodeV2 {
     Extension(ExtensionNode),
 }
 
+impl TrieNodeV2 {
+    /// Checks that this node matches its parent's inline or hashed RLP reference. A merged
+    /// extension must also commit to the branch RLP contained in this node.
+    pub fn matches_rlp_reference(&self, reference: &RlpNode) -> bool {
+        let mut encoded = Vec::new();
+        if let Self::Branch(branch) = self &&
+            !branch.key.is_empty()
+        {
+            let child = BranchNodeRef::new(&branch.stack, branch.state_mask).rlp(&mut encoded);
+            if branch.branch_rlp_node.as_ref() != Some(&child) {
+                return false;
+            }
+            encoded.clear();
+        }
+        self.encode(&mut encoded);
+        &RlpNode::from_rlp(&encoded) == reference
+    }
+}
+
 impl Encodable for TrieNodeV2 {
     fn length(&self) -> usize {
         match self {
@@ -251,6 +270,22 @@ mod tests {
     use super::*;
     use alloy_primitives::B256;
     use proptest::prelude::*;
+
+    #[test]
+    fn merged_extension_authenticates_its_branch() {
+        let key = Nibbles::from_nibbles([1]);
+        let mask = TrieMask::new(0b11);
+        let mut stack =
+            vec![RlpNode::word_rlp(&B256::ZERO), RlpNode::word_rlp(&B256::repeat_byte(1))];
+        let child = BranchNodeRef::new(&stack, mask).rlp(&mut Vec::new());
+        let node =
+            TrieNodeV2::Branch(BranchNodeV2::new(key, stack.clone(), mask, Some(child.clone())));
+        let reference = RlpNode::from_rlp(&alloy_rlp::encode(&node));
+        assert!(node.matches_rlp_reference(&reference));
+        stack.swap(0, 1);
+        let wrong_branch = TrieNodeV2::Branch(BranchNodeV2::new(key, stack, mask, Some(child)));
+        assert!(!wrong_branch.matches_rlp_reference(&reference));
+    }
 
     fn assert_roundtrip_and_length(node: TrieNodeV2) {
         let encoded = alloy_rlp::encode(&node);

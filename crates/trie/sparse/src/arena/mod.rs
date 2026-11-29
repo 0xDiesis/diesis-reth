@@ -416,7 +416,11 @@ impl ArenaSparseSubtrie {
 
     /// Reveals nodes inside this subtrie. Uses [`ArenaCursor::seek`] to locate the ancestor
     /// node, then replaces blinded children with the proof nodes.
-    fn reveal_nodes(&mut self, nodes: &mut [ProofTrieNodeV2]) -> SparseTrieResult<()> {
+    fn reveal_nodes(
+        &mut self,
+        nodes: &mut [ProofTrieNodeV2],
+        verify: bool,
+    ) -> SparseTrieResult<()> {
         if nodes.is_empty() {
             return Ok(());
         }
@@ -436,7 +440,8 @@ impl ArenaSparseSubtrie {
                 &self.buffers.cursor,
                 node,
                 find_result,
-            )
+                verify,
+            )?
             .is_some_and(|child_idx| matches!(self.arena[child_idx], ArenaSparseNode::Leaf { .. }))
             {
                 self.num_leaves += 1;
@@ -615,6 +620,8 @@ pub struct ArenaParallelSparseTrie {
     buffers: ArenaTrieBuffers,
     /// Thresholds controlling when parallelism is enabled for different operations.
     parallelism_thresholds: ArenaParallelismThresholds,
+    /// Authenticate revealed nodes against their already known parent references.
+    verify_reveals: bool,
 }
 
 impl ArenaParallelSparseTrie {
@@ -624,6 +631,13 @@ impl ArenaParallelSparseTrie {
         thresholds: ArenaParallelismThresholds,
     ) -> Self {
         self.parallelism_thresholds = thresholds;
+        self
+    }
+
+    /// Verifies newly revealed nodes against their blinded references, including extension
+    /// children. The caller must authenticate the root of a newly initialized trie separately.
+    pub const fn with_verified_reveals(mut self) -> Self {
+        self.verify_reveals = true;
         self
     }
 
@@ -1968,10 +1982,11 @@ impl ArenaParallelSparseTrie {
         cursor: &ArenaCursor,
         node: &mut ProofTrieNodeV2,
         find_result: SeekResult,
-    ) -> Option<Index> {
+        verify: bool,
+    ) -> SparseTrieResult<Option<Index>> {
         let SeekResult::Blinded = find_result else {
             // Already revealed, no child slot, or diverged — skip this proof node.
-            return None;
+            return Ok(None);
         };
 
         let head = cursor.head().expect("cursor is non-empty");
@@ -1994,9 +2009,16 @@ impl ArenaParallelSparseTrie {
 
         let child = head_branch.children[dense_child_idx];
         if !child.is_blinded() {
-            return None;
+            return Ok(None);
         }
         let cached_rlp = arena.blinded(child).clone();
+        if verify && !node.node.matches_rlp_reference(&cached_rlp) {
+            return Err(SparseTrieErrorKind::Reveal {
+                path: node.path,
+                node: Box::new(node.node.clone()),
+            }
+            .into());
+        }
 
         trace!(
             target: TRACE_TARGET,
@@ -2016,7 +2038,7 @@ impl ArenaParallelSparseTrie {
         arena[head_idx].branch_mut().children[dense_child_idx] = BranchChild::revealed(child_idx);
         arena.take_blinded(child);
 
-        Some(child_idx)
+        Ok(Some(child_idx))
     }
 
     #[cfg(all(debug_assertions, not(feature = "fuzz")))]
@@ -2079,6 +2101,7 @@ impl Default for ArenaParallelSparseTrie {
             root,
             buffers: ArenaTrieBuffers::default(),
             parallelism_thresholds: ArenaParallelismThresholds::default(),
+            verify_reveals: false,
         }
     }
 }
@@ -2176,7 +2199,13 @@ impl SparseTrie for ArenaParallelSparseTrie {
         // Sort nodes lexicographically by path.
         nodes.sort_unstable_by_key(|n| n.path);
 
-        let threshold = self.parallelism_thresholds.min_revealed_nodes;
+        // Checked reveals may return early. Keep subtries in the arena so an error cannot
+        // strand a checked-out subtrie.
+        let threshold = if self.verify_reveals {
+            usize::MAX
+        } else {
+            self.parallelism_thresholds.min_revealed_nodes
+        };
 
         // Take the cursor out to avoid borrow conflicts with `self`.
         let mut cursor = mem::take(&mut self.buffers.cursor);
@@ -2206,7 +2235,8 @@ impl SparseTrie for ArenaParallelSparseTrie {
                         &cursor,
                         &mut nodes[node_idx],
                         SeekResult::Blinded,
-                    );
+                        self.verify_reveals,
+                    )?;
                     node_idx += 1;
 
                     if let Some(child_idx) = child_idx {
@@ -2246,7 +2276,7 @@ impl SparseTrie for ArenaParallelSparseTrie {
                         let mut subtrie_nodes: Vec<ProofTrieNodeV2> = (subtrie_start..node_idx)
                             .map(|i| mem::replace(&mut nodes[i], ProofTrieNodeV2::empty()))
                             .collect();
-                        subtrie.reveal_nodes(&mut subtrie_nodes)?;
+                        subtrie.reveal_nodes(&mut subtrie_nodes, self.verify_reveals)?;
                     }
                 }
                 _ => {
@@ -2267,14 +2297,14 @@ impl SparseTrie for ArenaParallelSparseTrie {
         // Reveal taken subtries, in parallel if more than one.
         if taken.len() == 1 {
             let (_, subtrie, node_vec) = &mut taken[0];
-            subtrie.reveal_nodes(node_vec)?;
+            subtrie.reveal_nodes(node_vec, false)?;
         } else {
             let parent_span = tracing::Span::current();
             let results: Vec<SparseTrieResult<()>> = taken
                 .par_iter_mut()
                 .map(|(_, subtrie, node_vec)| {
                     let _guard = parent_span.enter();
-                    subtrie.reveal_nodes(node_vec)
+                    subtrie.reveal_nodes(node_vec, false)
                 })
                 .collect();
 

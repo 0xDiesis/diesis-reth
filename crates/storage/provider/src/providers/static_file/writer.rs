@@ -23,6 +23,7 @@ use std::{
     fs::OpenOptions,
     path::{Path, PathBuf},
     sync::{Arc, Weak},
+    thread,
 };
 use tracing::{debug, instrument};
 
@@ -189,18 +190,53 @@ impl<N: NodePrimitives> StaticFileWriters<N> {
     pub(crate) fn finalize(&self) -> ProviderResult<()> {
         debug!(target: "providers::static_file", "Finalizing all static file segments into disk");
 
-        for writer_lock in [
-            &self.headers,
-            &self.transactions,
-            &self.receipts,
-            &self.transaction_senders,
-            &self.account_change_sets,
-            &self.storage_change_sets,
-        ] {
-            let mut writer = writer_lock.write();
-            if let Some(writer) = writer.as_mut() {
-                writer.finalize()?;
+        // Hold the writers across both phases so no append or competing commit can move a
+        // segment's frontier between its durable config write and index publication.
+        let mut guards = [
+            self.headers.write(),
+            self.transactions.write(),
+            self.receipts.write(),
+            self.transaction_senders.write(),
+            self.account_change_sets.write(),
+            self.storage_change_sets.write(),
+        ];
+        if guards.iter().filter_map(|guard| guard.as_ref()).any(|w| w.will_prune_on_commit()) {
+            return Err(StaticFileWriterError::FinalizeWithPruneQueued.into());
+        }
+
+        let span = tracing::Span::current();
+        thread::scope(|scope| -> ProviderResult<()> {
+            let mut dirty = guards
+                .iter_mut()
+                .filter_map(|guard| guard.as_mut())
+                .filter(|writer| writer.writer.is_dirty());
+            if let Some(first) = dirty.next() {
+                // One job per active segment, with the caller handling the first segment.
+                let mut workers = Vec::new();
+                for writer in dirty {
+                    let span = &span;
+                    workers.push(
+                        thread::Builder::new()
+                            .spawn_scoped(scope, move || {
+                                let _guard = span.enter();
+                                writer.flush_config()
+                            })
+                            .map_err(ProviderError::other)?,
+                    );
+                }
+                let mut result = first.flush_config();
+                for worker in workers {
+                    let flushed =
+                        worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                    result = result.and(flushed);
+                }
+                result?;
             }
+            Ok(())
+        })?;
+
+        for writer in guards.iter_mut().filter_map(|guard| guard.as_mut()) {
+            writer.publish_flushed_config()?;
         }
 
         debug!(target: "providers::static_file", "Finalized all static file segments into disk");
@@ -250,6 +286,8 @@ pub struct StaticFileProviderRW<N> {
     prune_on_commit: Option<PruneStrategy>,
     /// Whether `sync_all()` has been called. Used by `finalize()` to avoid redundant syncs.
     synced: bool,
+    /// A durable config still needs to be published to the reader index.
+    index_pending: bool,
     /// Changeset offsets sidecar writer (only for changeset segments).
     changeset_offsets: Option<ChangesetOffsetWriter>,
     /// Current block's changeset offset being written.
@@ -278,6 +316,7 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
             metrics,
             prune_on_commit: None,
             synced: false,
+            index_pending: false,
             changeset_offsets: None,
             current_changeset_offset: None,
         };
@@ -560,7 +599,7 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
         if self.writer.is_dirty() {
             self.writer.sync_all().map_err(ProviderError::other)?;
         }
-        self.synced = true;
+        self.synced = self.writer.is_dirty();
         Ok(())
     }
 
@@ -579,17 +618,28 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
         if self.prune_on_commit.is_some() {
             return Err(StaticFileWriterError::FinalizeWithPruneQueued.into());
         }
+        self.flush_config()?;
+        self.publish_flushed_config()
+    }
+
+    fn flush_config(&mut self) -> ProviderResult<()> {
         if self.writer.is_dirty() {
             if !self.synced {
-                // Must call self.sync_all() to flush changeset offsets and update
-                // the header's changeset_offsets_len, not just the inner writer
+                // The sidecar and its final offset must be durable before the config refers to it.
                 self.sync_all()?;
             }
-
+            self.synced = false;
             self.writer.finalize().map_err(ProviderError::other)?;
-            self.update_index()?;
+            self.index_pending = true;
         }
-        self.synced = false;
+        Ok(())
+    }
+
+    fn publish_flushed_config(&mut self) -> ProviderResult<()> {
+        if self.index_pending {
+            self.update_index()?;
+            self.index_pending = false;
+        }
         Ok(())
     }
 
@@ -665,8 +715,10 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
                 "Committed writer to disk"
             );
 
-            self.update_index()?;
+            self.index_pending = true;
         }
+        self.synced = false;
+        self.publish_flushed_config()?;
 
         // Pruned rows are cut from the files only now. Both the cached jar `update_index` just
         // replaced and the one it installed may still map the uncut length: the replaced one waits

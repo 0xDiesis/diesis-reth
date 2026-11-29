@@ -3280,6 +3280,73 @@ mod tests {
     use reth_db::{tables, transaction::DbTxMut};
 
     #[test]
+    fn finalize_publishes_headers_and_changesets_after_sync() -> eyre::Result<()> {
+        let (static_dir, _) = create_test_static_files_dir();
+        let static_files = StaticFileProvider::<EthPrimitives>::read_write(static_dir.path())?;
+        let headers = StaticFileSegment::Headers;
+        let changesets = StaticFileSegment::AccountChangeSets;
+        let hash = B256::with_last_byte(1);
+        {
+            let mut writer = static_files.latest_writer(headers)?;
+            writer.append_header(&Header::default(), &hash)?;
+            writer.sync_all()?;
+        }
+        {
+            let mut writer = static_files.latest_writer(changesets)?;
+            writer.append_account_changeset(vec![], 0)?;
+            writer.sync_all()?;
+        }
+
+        static_files.finalize()?;
+        assert_eq!(static_files.block_hash(0)?, Some(hash));
+        assert_eq!(static_files.get_highest_static_file_block(changesets), Some(0));
+        let reopened = StaticFileProvider::<EthPrimitives>::read_only(static_dir.path())?;
+        assert_eq!(reopened.block_hash(0)?, Some(hash));
+        assert_eq!(reopened.get_highest_static_file_block(changesets), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn finalize_flush_error_defers_every_reader_index_until_retry() -> eyre::Result<()> {
+        let (static_dir, _) = create_test_static_files_dir();
+        let static_files = StaticFileProvider::<EthPrimitives>::read_write(static_dir.path())?;
+        let headers = StaticFileSegment::Headers;
+        let changesets = StaticFileSegment::AccountChangeSets;
+        let hash = B256::with_last_byte(1);
+        {
+            let mut writer = static_files.latest_writer(headers)?;
+            writer.append_header(&Header::default(), &hash)?;
+            writer.sync_all()?;
+        }
+        {
+            let mut writer = static_files.latest_writer(changesets)?;
+            writer.append_account_changeset(vec![], 0)?;
+            writer.sync_all()?;
+        }
+        let blocked_config_temp = static_dir
+            .path()
+            .join(changesets.filename(&static_files.find_fixed_range(changesets, 0)))
+            .with_extension("tmp");
+        reth_fs_util::create_dir_all(&blocked_config_temp)?;
+
+        let error = static_files.finalize().unwrap_err();
+        assert!(matches!(
+            error.downcast_other_ref::<reth_nippy_jar::NippyJarError>(),
+            Some(reth_nippy_jar::NippyJarError::FileSystem(
+                reth_fs_util::FsPathError::CreateFile { path, .. }
+            )) if path == &blocked_config_temp
+        ));
+        assert_eq!(static_files.get_highest_static_file_block(headers), None);
+        assert_eq!(static_files.get_highest_static_file_block(changesets), None);
+
+        std::fs::remove_dir(&blocked_config_temp)?;
+        static_files.finalize()?;
+        assert_eq!(static_files.block_hash(0)?, Some(hash));
+        assert_eq!(static_files.get_highest_static_file_block(changesets), Some(0));
+        Ok(())
+    }
+
+    #[test]
     fn recovery_prunes_transaction_zero_at_empty_genesis() -> eyre::Result<()> {
         use crate::{
             test_utils::create_test_provider_factory, StaticFileProviderFactory,

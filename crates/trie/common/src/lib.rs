@@ -48,7 +48,9 @@ pub use target_v2::{
 };
 
 mod key;
-pub use key::{KeccakKeyHasher, KeyHasher};
+pub use key::{hash_address, hash_storage_key, KeccakKeyHasher, KeyHasher};
+#[cfg(feature = "std")]
+pub use key::{key_hash_cache_stats, KeyHashCacheStats};
 
 mod nibbles;
 pub use nibbles::{

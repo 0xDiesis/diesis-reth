@@ -10,7 +10,7 @@ use reth_ethereum_primitives::EthPrimitives;
 use reth_metrics::Metrics;
 use reth_primitives_traits::{
     dashmap::{self, DashMap},
-    Account, NodePrimitives,
+    Account, AlloyBlockHeader, BlockHeader, NodePrimitives, SealedHeader,
 };
 use reth_prune_types::PruneSegment;
 use reth_storage_api::{
@@ -21,6 +21,7 @@ use reth_storage_api::{
     StorageSettingsCache,
 };
 use reth_trie::{
+    hash_address, hash_storage_key,
     hashed_cursor::{
         zero_destroyed_account_storage, HashedCursorFactory, HashedPostStateCursorFactory,
     },
@@ -28,14 +29,14 @@ use reth_trie::{
     proof_v2::ProofCursorMetrics,
     trie_cursor::{
         InMemoryTrieCursor, InMemoryTrieCursorFactory, TrieCursor, TrieCursorFactory,
-        TrieStorageCursor,
+        TrieCursorIter, TrieStorageCursor,
     },
     updates::TrieUpdates,
     witness::TrieWitness,
     AccountProof, DecodedMultiProofV2, ExecutionWitnessMode, HashedPostState,
     HashedPostStateSorted, HashedStorage, KeccakKeyHasher, MultiProof, MultiProofTargets,
-    MultiProofTargetsV2, StateRoot, StorageMultiProof, StorageProof, StorageRoot, TrieInput,
-    TrieInputSorted,
+    MultiProofTargetsV2, Nibbles, SparseStateRootCarry, StateRoot, StorageMultiProof, StorageProof,
+    StorageRoot, TrieInput, TrieInputSorted,
 };
 use reth_trie_db::{
     DatabaseAccountTrieCursor, DatabaseHashedCursorFactory, DatabaseProof, DatabaseStateRoot,
@@ -529,7 +530,7 @@ where
 {
     fn basic_account_from_db(&self, address: &Address) -> ProviderResult<Option<Account>> {
         if self.provider().cached_storage_settings().use_hashed_state() {
-            let hashed_address = alloy_primitives::keccak256(address);
+            let hashed_address = hash_address(address);
             self.provider()
                 .tx()
                 .get_by_encoded_key::<tables::HashedAccounts>(&hashed_address)
@@ -665,6 +666,130 @@ where
     }
 }
 
+impl<Provider, N: NodePrimitives> OverlayStateProvider<Provider, N>
+where
+    Provider: Deref,
+    Provider::Target: DBProvider
+        + StageCheckpointReader
+        + PruneCheckpointReader
+        + ChangeSetReader
+        + StorageChangeSetReader
+        + BlockNumReader
+        + StorageSettingsCache,
+{
+    /// Computes the child delta using a retained sparse trie over this provider's exact parent.
+    /// A cold or failed sparse attempt uses the regular walker. The caller promotes the pending
+    /// trie only after sealing and accepting the matching child.
+    pub fn state_root_with_sparse_carry(
+        &self,
+        carry: &mut SparseStateRootCarry,
+        parent: &SealedHeader<impl BlockHeader>,
+        generation: u64,
+        hashed_state: &HashedPostState,
+    ) -> ProviderResult<(B256, TrieUpdates)> {
+        self.state_root_with_carry(carry, parent, generation, hashed_state, None)
+    }
+
+    fn state_root_with_carry(
+        &self,
+        carry: &mut SparseStateRootCarry,
+        parent: &SealedHeader<impl BlockHeader>,
+        generation: u64,
+        hashed_state: &HashedPostState,
+        expected_root: Option<B256>,
+    ) -> ProviderResult<(B256, TrieUpdates)> {
+        if self
+            .overlay_builder
+            .as_ref()
+            .is_none_or(|builder| !builder.provides_full_parent(parent.hash()))
+        {
+            carry.clear();
+            return self.state_root_with_updates(hashed_state.clone());
+        }
+
+        let sparse = carry.calculate(
+            parent,
+            generation,
+            hashed_state,
+            |targets| self.multiproof_v2(targets, true),
+            |address| self.destroyed_storage_paths(address),
+        );
+        match sparse {
+            Some(result)
+                if result.warm && expected_root.is_none_or(|root| root == result.state_root) =>
+            {
+                Ok((result.state_root, result.updates))
+            }
+            Some(result) if result.warm => {
+                carry.clear();
+                self.state_root_with_updates(hashed_state.clone())
+            }
+            cold => {
+                let reference = self.state_root_with_updates(hashed_state.clone());
+                if let Some(result) = cold &&
+                    !reference.as_ref().is_ok_and(|(root, _)| *root == result.state_root)
+                {
+                    carry.clear();
+                }
+                reference
+            }
+        }
+    }
+
+    /// Computes and verifies the sparse result against a sealed child header before retaining it.
+    /// This is used by synchronous block verification, which already knows both header identities.
+    pub fn state_root_for_sealed_child(
+        &self,
+        parent: &SealedHeader<N::BlockHeader>,
+        child: &SealedHeader<N::BlockHeader>,
+        hashed_state: &HashedPostState,
+    ) -> ProviderResult<(B256, TrieUpdates)> {
+        let Some(builder) = self.overlay_builder.as_ref() else {
+            return self.state_root_with_updates(hashed_state.clone());
+        };
+        let Some(mut carry) = builder.overlay_manager().try_lock_sparse_root_carry() else {
+            return self.state_root_with_updates(hashed_state.clone());
+        };
+        if !carry.enabled() {
+            return self.state_root_with_updates(hashed_state.clone());
+        }
+        if child.parent_hash() != parent.hash() ||
+            parent.number().checked_add(1) != Some(child.number())
+        {
+            carry.clear();
+            return self.state_root_with_updates(hashed_state.clone());
+        }
+        // The manager is scoped to this engine and storage instance. A storage format switch
+        // invalidates retained masks even if the block ancestry stays the same.
+        let generation = u64::from(self.is_v2);
+        let result = self.state_root_with_carry(
+            &mut carry,
+            parent,
+            generation,
+            hashed_state,
+            Some(child.state_root()),
+        )?;
+        if result.0 == child.state_root() {
+            carry.promote(child, generation);
+        } else {
+            carry.clear();
+        }
+        Ok(result)
+    }
+
+    fn destroyed_storage_paths(&self, address: B256) -> ProviderResult<Vec<Nibbles>> {
+        reth_trie_db::with_adapter!(self.provider(), |A| {
+            let input = self.state_trie_overlay(true)?.input();
+            let factory = InMemoryTrieCursorFactory::new(
+                DatabaseTrieCursorFactory::<_, A>::new(self.provider().tx()),
+                input.nodes.as_ref(),
+            );
+            let mut cursor = factory.storage_trie_cursor(address)?;
+            TrieCursorIter::new(&mut cursor).map(|node| Ok(node?.0)).collect()
+        })
+    }
+}
+
 impl<Provider, N: NodePrimitives> StorageRootProvider for OverlayStateProvider<Provider, N>
 where
     Provider: Deref,
@@ -682,7 +807,7 @@ where
         hashed_storage: HashedStorage,
     ) -> ProviderResult<B256> {
         reth_trie_db::with_adapter!(self.provider(), |A| {
-            let hashed_address = alloy_primitives::keccak256(address);
+            let hashed_address = hash_address(address);
             let input = self.build_overlay(
                 TrieInputSorted::from_state(
                     HashedPostState::from_hashed_storage(hashed_address, hashed_storage)
@@ -713,7 +838,7 @@ where
         hashed_storage: HashedStorage,
     ) -> ProviderResult<StorageMultiProof> {
         reth_trie_db::with_adapter!(self.provider(), |A| {
-            let hashed_address = alloy_primitives::keccak256(address);
+            let hashed_address = hash_address(address);
             let input = self.build_overlay(
                 TrieInputSorted::from_state(
                     HashedPostState::from_hashed_storage(hashed_address, hashed_storage)
@@ -945,8 +1070,8 @@ where
         zero_if_missing: bool,
     ) -> ProviderResult<Option<alloy_primitives::StorageValue>> {
         if self.provider().cached_storage_settings().use_hashed_state() {
-            let hashed_address = alloy_primitives::keccak256(address);
-            let hashed_slot = alloy_primitives::keccak256(storage_key);
+            let hashed_address = hash_address(address);
+            let hashed_slot = hash_storage_key(storage_key);
             let mut cursor = self.provider().tx().cursor_dup_read::<tables::HashedStorages>()?;
             let value = cursor
                 .seek_by_key_subkey(hashed_address, hashed_slot)?
@@ -1346,6 +1471,36 @@ mod tests {
             account_keys(provider.state_trie_overlay(false).unwrap()),
             vec![B256::with_last_byte(3), B256::with_last_byte(4)]
         );
+    }
+
+    #[test]
+    fn sparse_carry_falls_back_for_cap_and_unmatched_parent_view() {
+        let (factory, blocks) = setup_frontiers(1, 1);
+        let manager = OverlayManager::<EthPrimitives>::default();
+        let parent = blocks[1].recovered_block().sealed_block().sealed_header();
+        let provider =
+            OverlayStateProviderFactory::new(factory, manager.overlay_builder(parent.hash()))
+                .database_provider_ro()
+                .unwrap();
+        let state = HashedPostState::default()
+            .with_accounts([(B256::with_last_byte(1), Some(Account::default()))]);
+        let expected = provider.state_root_with_updates(state.clone()).unwrap();
+        let mut bounded = SparseStateRootCarry::with_max_bytes(1024);
+        assert_eq!(
+            provider.state_root_with_sparse_carry(&mut bounded, parent, 1, &state).unwrap(),
+            expected
+        );
+        assert_eq!(bounded.stats().cap_fallbacks, 1);
+
+        let other_parent = blocks[0].recovered_block().sealed_block().sealed_header();
+        let mut mismatched = SparseStateRootCarry::with_max_bytes(96 * 1024 * 1024);
+        assert_eq!(
+            provider
+                .state_root_with_sparse_carry(&mut mismatched, other_parent, 1, &state)
+                .unwrap(),
+            expected
+        );
+        assert_eq!(mismatched.stats(), reth_trie::SparseStateRootCarryStats::default());
     }
 
     #[test]
