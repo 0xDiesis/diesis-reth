@@ -617,6 +617,91 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn sparse_carry_matches_reference_across_hot_blocks() -> Result<(), Box<dyn std::error::Error>>
+    {
+        type Adapter = crate::PackedKeyAdapter;
+        let reference = create_test_provider_factory();
+        let sparse = create_test_provider_factory();
+        for factory in [&reference, &sparse] {
+            factory.set_storage_settings_cache(StorageSettings::v2());
+        }
+
+        let accounts: Vec<_> = (0..100u8).map(|index| keccak256([index])).collect();
+        // The common prefix leaves a non-root storage branch to persist.
+        let mut anchor = B256::ZERO;
+        anchor[0] = 0x01;
+        let alternating = [0x10, 0x20].map(|nibble| {
+            let mut slot = B256::ZERO;
+            slot[1] = nibble;
+            slot
+        });
+        let mut parent =
+            SealedHeader::seal_slow(Header { state_root: EMPTY_ROOT_HASH, ..Default::default() });
+        let mut carry = SparseStateRootCarry::with_max_bytes(16 * 1024 * 1024);
+
+        for number in 1..=100 {
+            let active = number as usize % alternating.len();
+            let change = HashedPostState::default()
+                .with_accounts(accounts.iter().map(|&address| {
+                    (address, Some(Account { nonce: number, ..Default::default() }))
+                }))
+                .with_storages(accounts.iter().map(|&address| {
+                    (
+                        address,
+                        HashedStorage::from_iter([
+                            (anchor, U256::from(number)),
+                            (B256::ZERO, U256::from(number)),
+                            (alternating[active], U256::from(number)),
+                            (alternating[1 - active], U256::ZERO),
+                        ]),
+                    )
+                }));
+            let sorted = change.clone_into_sorted();
+            let reference_writer = reference.provider_rw()?;
+            let candidate_writer = sparse.provider_rw()?;
+            let (root, updates) =
+                reference_root_and_updates::<Adapter>(reference_writer.tx_ref(), &sorted)?;
+            let candidate = sparse_attempt::<Adapter>(
+                &mut carry,
+                &parent,
+                1,
+                &change,
+                candidate_writer.tx_ref(),
+            )?;
+            assert_eq!(candidate.state_root, root, "block {number}");
+            assert_eq!(candidate.warm, number > 1, "block {number}");
+            assert!(!updates.storage_tries.is_empty(), "block {number}");
+            // The reference may mark a rewritten row as removed before reinserting it.
+            let updates = updates.into_sorted();
+            let candidate_updates = candidate.updates.into_sorted();
+            assert_eq!(candidate_updates, updates, "block {number}");
+
+            reference_writer.write_hashed_state(&sorted)?;
+            reference_writer.write_trie_updates_sorted(&updates)?;
+            candidate_writer.write_hashed_state(&sorted)?;
+            candidate_writer.write_trie_updates_sorted(&candidate_updates)?;
+            reference_writer.commit()?;
+            candidate_writer.commit()?;
+            assert_persisted_tries_equal(
+                reference.provider()?.tx_ref(),
+                sparse.provider()?.tx_ref(),
+            )?;
+
+            let child = SealedHeader::seal_slow(Header {
+                parent_hash: parent.hash(),
+                number,
+                state_root: root,
+                ..Default::default()
+            });
+            assert!(carry.promote(&child, 1));
+            parent = child;
+        }
+        assert_eq!(carry.stats().warm_hits, 99);
+        assert_eq!(carry.stats().cap_fallbacks, 0);
+        Ok(())
+    }
+
     fn check_sparse_carry<A: crate::TrieTableAdapter>(
         settings: StorageSettings,
     ) -> Result<(), Box<dyn std::error::Error>> {

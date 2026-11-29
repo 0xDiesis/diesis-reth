@@ -20,13 +20,8 @@ use std::{
 };
 
 const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
-// Reserve for arena nodes, hashed child references, leaf values, traversal scratch and vector
-// growth. Charges are deliberately conservative and are not reclaimed until the entry is dropped.
-const BYTES_PER_REVEALED_NODE: usize = 4096;
-const BYTES_PER_INSERTION: usize = 8192;
 const MAX_PROOF_ROUNDS: usize = 32;
 const MAX_RETAINED_PARENTS: usize = 8;
-const BLIND_TRIE_BYTES: usize = BYTES_PER_REVEALED_NODE * 2;
 
 /// Retains recent authenticated sparse MPT states for a block producer or verifier.
 ///
@@ -144,16 +139,9 @@ impl SparseStateRootCarry {
             });
         }
 
-        // Charge proof nodes and insertions as they are discovered. Existing-key updates need no
-        // insertion reserve, and proof paths can share most of their nodes.
-        let trie_bytes = entry.map_or(BLIND_TRIE_BYTES, |index| self.retained[index].trie.bytes);
-        if trie_bytes > self.max_bytes {
-            self.stats.cap_fallbacks += 1;
-            return None;
-        }
-
         let mut trie = if let Some(index) = entry {
             let entry = self.retained.remove(index).expect("exact parent is retained");
+            let trie_bytes = entry.trie.bytes;
             if trie_bytes <= self.max_bytes - trie_bytes {
                 let trie = Arc::clone(&entry.trie);
                 // Keep the exact parent ahead of older states when the mutable copy grows.
@@ -162,21 +150,32 @@ impl SparseStateRootCarry {
                 (*trie).clone()
             } else {
                 self.retained.retain(|other| !Arc::ptr_eq(&entry.trie, &other.trie));
+                reserve(&mut self.retained, trie_bytes, self.max_bytes);
                 Arc::unwrap_or_clone(entry.trie)
             }
         } else {
-            reserve(&mut self.retained, trie_bytes, self.max_bytes);
-            BoundedTrie::default()
+            let trie = BoundedTrie::default();
+            if trie.bytes > self.max_bytes {
+                self.stats.cap_fallbacks += 1;
+                return None;
+            }
+            reserve(&mut self.retained, trie.bytes, self.max_bytes);
+            trie
         };
         let mut driver = ProofDriver {
             multiproof: &mut multiproof,
             max_bytes: self.max_bytes,
-            bytes: &mut trie.bytes,
+            bytes: trie.state.estimated_memory_bytes(),
             retained: &mut self.retained,
             stats: &mut self.stats,
         };
         let result =
-            apply_child(&mut trie.state, parent, post_state, &mut driver, &mut destroyed_storage);
+            apply_child(&mut trie.state, parent, post_state, &mut driver, &mut destroyed_storage)
+                .and_then(|result| {
+                    trie.bytes = trie.state.estimated_memory_bytes();
+                    driver.check_size(trie.bytes)?;
+                    Ok(result)
+                });
         let (state_root, updates) = match result {
             Ok(result) => result,
             Err(CarryFallback::Budget) => {
@@ -309,7 +308,7 @@ impl Default for BoundedTrie {
         let mut state =
             SparseStateTrie::new().with_updates(true).with_default_storage_trie(blind());
         *state.trie_mut() = blind();
-        Self { state, bytes: BLIND_TRIE_BYTES }
+        Self { bytes: state.estimated_memory_bytes(), state }
     }
 }
 
@@ -326,12 +325,14 @@ fn apply_child(
     addresses.dedup();
     // Resolve old account leaves first, including storage-only updates and exclusions.
     let touched = addresses.iter().map(|&address| (address, LeafUpdate::Touched)).collect();
-    driver.apply(trie.trie_mut(), None, touched)?;
+    let other_bytes = driver.bytes - trie.trie_mut().estimated_memory_bytes();
+    driver.apply(trie.trie_mut(), None, other_bytes, touched)?;
     if trie.root(TrieNodeEpoch::new(parent.number)).map_err(|_| CarryFallback::Proof)? !=
         parent.root
     {
         return Err(CarryFallback::Proof);
     }
+    driver.check_size(other_bytes + trie.trie_mut().estimated_memory_bytes())?;
     let epoch = TrieNodeEpoch::new(parent.number.checked_add(1).ok_or(CarryFallback::Proof)?);
     let mut account_updates = B256Map::default();
     let mut storage_tries = B256Map::default();
@@ -342,11 +343,16 @@ fn apply_child(
             .transpose()
             .map_err(|_| CarryFallback::Proof)?;
         let old_root = old.as_ref().map_or(EMPTY_ROOT_HASH, |account| account.storage_root);
-        let new_account = old.is_none();
         let account =
             post_state.accounts.get(&address).map_or_else(|| old.map(Account::from), Clone::clone);
         let Some(account) = account else {
-            trie.take_storage_trie(&address);
+            let map_bytes = trie.storage_trie_map_bytes();
+            if let Some(storage_trie) = trie.take_storage_trie(&address) {
+                driver.check_size(
+                    driver.bytes - storage_trie.estimated_memory_bytes() - map_bytes +
+                        trie.storage_trie_map_bytes(),
+                )?;
+            }
             if post_state.accounts.contains_key(&address) {
                 let removed_nodes = destroyed_storage(address).map_err(|_| CarryFallback::Proof)?;
                 if !removed_nodes.is_empty() {
@@ -362,37 +368,41 @@ fn apply_child(
             }
             continue;
         };
-        if new_account {
-            driver.charge(BYTES_PER_INSERTION)?;
-        }
         let mut storage_root = old_root;
         if let Some(storage) = post_state.storages.get(&address) &&
             !storage.is_empty()
         {
-            let mut storage_trie = trie.take_or_create_storage_trie(&address);
+            // Track the detached storage trie as part of this attempt while it is updated.
+            let map_bytes = trie.storage_trie_map_bytes();
+            let existing = trie.take_storage_trie(&address);
+            let other_bytes = driver.bytes -
+                map_bytes -
+                existing.as_ref().map_or(0, RevealableSparseTrie::estimated_memory_bytes) +
+                trie.storage_trie_map_bytes();
+            let mut storage_trie =
+                existing.unwrap_or_else(|| trie.take_or_create_storage_trie(&address));
+            driver.check_size(other_bytes + storage_trie.estimated_memory_bytes())?;
             let touched = storage.storage.keys().map(|&slot| (slot, LeafUpdate::Touched)).collect();
             if storage_trie.is_blind() && old_root == EMPTY_ROOT_HASH {
                 storage_trie
                     .reveal_root(crate::TrieNodeV2::EmptyRoot, None, true)
                     .map_err(|_| CarryFallback::Proof)?;
-                driver.charge(BYTES_PER_REVEALED_NODE)?;
+                driver.check_size(other_bytes + storage_trie.estimated_memory_bytes())?;
             }
-            driver.apply(&mut storage_trie, Some(address), touched)?;
+            driver.apply(&mut storage_trie, Some(address), other_bytes, touched)?;
             if storage_trie.root(TrieNodeEpoch::new(parent.number)) != Some(old_root) {
                 return Err(CarryFallback::Proof);
             }
-            let mut updates = B256Map::default();
-            for (&slot, &value) in &storage.storage {
-                let existing = storage_trie
-                    .as_revealed_ref()
-                    .and_then(|trie| trie.get_leaf_value(&Nibbles::unpack(slot)));
-                if !value.is_zero() && existing.is_none() {
-                    driver.charge(BYTES_PER_INSERTION)?;
-                }
-                let encoded = if value.is_zero() { Vec::new() } else { encode(value) };
-                updates.insert(slot, LeafUpdate::Changed(encoded));
-            }
-            driver.apply(&mut storage_trie, Some(address), updates)?;
+            driver.check_size(other_bytes + storage_trie.estimated_memory_bytes())?;
+            let updates = storage
+                .storage
+                .iter()
+                .map(|(&slot, &value)| {
+                    let encoded = if value.is_zero() { Vec::new() } else { encode(value) };
+                    (slot, LeafUpdate::Changed(encoded))
+                })
+                .collect();
+            driver.apply(&mut storage_trie, Some(address), other_bytes, updates)?;
             let revealed = storage_trie.as_revealed_mut().ok_or(CarryFallback::Proof)?;
             storage_root = revealed.root(epoch);
             let collected = revealed.take_updates();
@@ -405,13 +415,19 @@ fn apply_child(
             if !updates.is_empty() {
                 storage_tries.insert(address, updates);
             }
+            let map_bytes = trie.storage_trie_map_bytes();
+            let storage_bytes = storage_trie.estimated_memory_bytes();
             trie.insert_storage_trie(address, storage_trie);
+            driver.check_size(
+                other_bytes - map_bytes + trie.storage_trie_map_bytes() + storage_bytes,
+            )?;
         }
         account_updates
             .insert(address, LeafUpdate::Changed(encode(account.into_trie_account(storage_root))));
     }
 
-    driver.apply(trie.trie_mut(), None, account_updates)?;
+    let other_bytes = driver.bytes - trie.trie_mut().estimated_memory_bytes();
+    driver.apply(trie.trie_mut(), None, other_bytes, account_updates)?;
     let root = trie.root(epoch).map_err(|_| CarryFallback::Proof)?;
     let mut accounts =
         trie.trie_mut().as_revealed_mut().ok_or(CarryFallback::Proof)?.take_updates();
@@ -436,23 +452,22 @@ enum CarryFallback {
 struct ProofDriver<'a> {
     multiproof: &'a mut dyn FnMut(MultiProofTargetsV2) -> ProviderResult<DecodedMultiProofV2>,
     max_bytes: usize,
-    bytes: &'a mut usize,
+    bytes: usize,
     retained: &'a mut VecDeque<RetainedTrie>,
     stats: &'a mut SparseStateRootCarryStats,
 }
 
 impl ProofDriver<'_> {
-    fn reserve_growth(&mut self, bytes: usize) -> Result<usize, CarryFallback> {
-        let new_size = self.bytes.saturating_add(bytes);
-        if new_size > self.max_bytes {
+    // Bulk trie operations may change arena capacity, replace leaves, or free subtries.
+    // Check the resulting resident state before starting another operation.
+    fn check_size(&mut self, bytes: usize) -> Result<(), CarryFallback> {
+        if bytes > self.max_bytes {
             return Err(CarryFallback::Budget);
         }
-        reserve(self.retained, new_size, self.max_bytes);
-        Ok(new_size)
-    }
-
-    fn charge(&mut self, bytes: usize) -> Result<(), CarryFallback> {
-        *self.bytes = self.reserve_growth(bytes)?;
+        if bytes > self.bytes {
+            reserve(self.retained, bytes, self.max_bytes);
+        }
+        self.bytes = bytes;
         Ok(())
     }
 
@@ -460,10 +475,14 @@ impl ProofDriver<'_> {
         &mut self,
         trie: &mut RevealableSparseTrie,
         storage_address: Option<B256>,
+        other_bytes: usize,
         mut updates: B256Map<LeafUpdate>,
     ) -> Result<(), CarryFallback> {
         // The current misses are batched together. A deletion can then expose a previously
         // unknown sibling needed to collapse its branch.
+        if updates.is_empty() {
+            return Ok(());
+        }
         for round in 0..=MAX_PROOF_ROUNDS {
             let mut missing = B256Map::default();
             trie.update_leaves(&mut updates, |key, parent| {
@@ -473,6 +492,7 @@ impl ProofDriver<'_> {
                     .or_insert(parent);
             })
             .map_err(|_| CarryFallback::Proof)?;
+            self.check_size(other_bytes + trie.estimated_memory_bytes())?;
             if missing.is_empty() {
                 return Ok(());
             }
@@ -502,9 +522,8 @@ impl ProofDriver<'_> {
             if nodes.is_empty() {
                 return Err(CarryFallback::Proof);
             }
-            // The proof batch is temporary. Charge its actual nodes before growing the trie.
-            self.charge(nodes.len().saturating_mul(BYTES_PER_REVEALED_NODE))?;
             trie.reveal_v2_proof_nodes(&mut nodes, true).map_err(|_| CarryFallback::Proof)?;
+            self.check_size(other_bytes + trie.estimated_memory_bytes())?;
         }
         Err(CarryFallback::ProofRounds)
     }
@@ -522,7 +541,7 @@ fn reserve(retained: &mut VecDeque<RetainedTrie>, attempt_bytes: usize, max_byte
             }
         })
     };
-    while attempt_bytes.saturating_add(retained_bytes(retained)) > max_bytes {
+    while retained_bytes(retained) > max_bytes - attempt_bytes {
         retained.pop_front();
     }
 }
@@ -530,8 +549,9 @@ fn reserve(retained: &mut VecDeque<RetainedTrie>, attempt_bytes: usize, max_byte
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ProofTrieNodeV2;
+    use crate::{HashedStorage, ProofTrieNodeV2};
     use alloy_consensus::Header;
+    use alloy_primitives::{keccak256, U256};
 
     #[test]
     fn active_proof_evicts_the_oldest_unrelated_parent() {
@@ -542,7 +562,8 @@ mod tests {
                 ..Default::default()
             })
         };
-        let mut carry = SparseStateRootCarry::with_max_bytes(7 * BLIND_TRIE_BYTES);
+        let blind_bytes = BoundedTrie::default().bytes;
+        let mut carry = SparseStateRootCarry::with_max_bytes(6 * blind_bytes);
         for number in 0..6 {
             carry.retained.push_back(RetainedTrie {
                 identity: StateIdentity::new(&header(number), 1),
@@ -567,7 +588,12 @@ mod tests {
         assert!(result.is_some_and(|result| result.warm));
         assert_eq!(carry.stats().cap_fallbacks, 0);
         let retained: Vec<_> = carry.retained.iter().map(|entry| entry.identity.hash).collect();
-        assert_eq!(retained, [3, 4, 5, 1].map(|number| header(number).hash()));
+        let lru = [0, 2, 3, 4, 5, 1].map(|number| header(number).hash());
+        assert!((1..lru.len()).contains(&retained.len()));
+        assert_eq!(retained, lru[lru.len() - retained.len()..]);
+        assert!(
+            retained.len() * blind_bytes + carry.pending.unwrap().trie.bytes <= carry.max_bytes
+        );
     }
 
     #[test]
@@ -629,10 +655,88 @@ mod tests {
     }
 
     #[test]
-    fn proof_growth_over_budget_clears_pending_candidate() {
+    fn hot_storage_churn_stabilizes_resident_bytes() {
+        let mut carry = SparseStateRootCarry::with_max_bytes(DEFAULT_MAX_BYTES);
+        let mut parent =
+            SealedHeader::seal_slow(Header { state_root: EMPTY_ROOT_HASH, ..Default::default() });
+        let accounts: Vec<_> = (0..400u16).map(|index| keccak256(index.to_be_bytes())).collect();
+        let alternating = [B256::with_last_byte(1), B256::with_last_byte(2)];
+        let mut first_hundred = Vec::new();
+        for number in 1..=1_000 {
+            let active = (number % 2) as usize;
+            let change = HashedPostState::default()
+                .with_accounts(accounts.iter().map(|&address| {
+                    (address, Some(Account { nonce: 256 + number, ..Default::default() }))
+                }))
+                .with_storages(accounts.iter().map(|&address| {
+                    (
+                        address,
+                        HashedStorage::from_iter([
+                            (B256::ZERO, U256::from(256 + number)),
+                            (alternating[active], U256::from(256 + number)),
+                            (alternating[1 - active], U256::ZERO),
+                        ]),
+                    )
+                }));
+            let result = carry
+                .calculate(
+                    &parent,
+                    1,
+                    &change,
+                    |targets| {
+                        assert_eq!(number, 1);
+                        assert!(targets.storage_targets.is_empty());
+                        Ok(DecodedMultiProofV2 {
+                            account_proofs: vec![ProofTrieNodeV2::empty()],
+                            ..Default::default()
+                        })
+                    },
+                    |_| unreachable!(),
+                )
+                .unwrap_or_else(|| panic!("block {number}: {:?}", carry.stats()));
+            assert_eq!(result.warm, number != 1);
+            let pending = carry.pending.as_ref().unwrap();
+            let bytes = pending.trie.bytes;
+            let total_bytes: usize =
+                carry.retained.iter().map(|entry| entry.trie.bytes).sum::<usize>() + bytes;
+            assert!(total_bytes <= carry.max_bytes, "block {number}: {total_bytes} bytes");
+            if number <= 100 {
+                first_hundred.push(bytes);
+            }
+            if number >= MAX_RETAINED_PARENTS as u64 {
+                assert!(carry.retained.len() >= MAX_RETAINED_PARENTS - 1);
+                let baseline = first_hundred[7];
+                assert!(
+                    (baseline * 9 / 10..=baseline * 11 / 10).contains(&bytes),
+                    "block {number}: {bytes} bytes, block 8: {baseline} bytes"
+                );
+            }
+            let child = SealedHeader::seal_slow(Header {
+                number,
+                parent_hash: parent.hash(),
+                state_root: result.state_root,
+                ..Default::default()
+            });
+            assert!(carry.promote(&child, 1));
+            parent = child;
+        }
+        assert_eq!(carry.stats().cap_fallbacks, 0);
+        assert_eq!(carry.stats().warm_hits, 999);
+        let settled = &first_hundred[7..];
+        eprintln!(
+            "resident trie bytes: block 1 {}, blocks 8–100 {}–{}, block 100 {}",
+            first_hundred[0],
+            settled.iter().min().unwrap(),
+            settled.iter().max().unwrap(),
+            first_hundred[99],
+        );
+    }
+
+    #[test]
+    fn growth_over_budget_clears_pending_candidate() {
         let parent =
             SealedHeader::seal_slow(Header { state_root: EMPTY_ROOT_HASH, ..Default::default() });
-        let mut carry = SparseStateRootCarry::with_max_bytes(BLIND_TRIE_BYTES);
+        let mut carry = SparseStateRootCarry::with_max_bytes(BoundedTrie::default().bytes);
         carry.retained.push_back(RetainedTrie {
             identity: StateIdentity::new(&parent, 1),
             trie: Arc::new(BoundedTrie::default()),

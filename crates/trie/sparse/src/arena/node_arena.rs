@@ -90,6 +90,22 @@ impl NodeArena {
         self.nodes.len() - self.free.len()
     }
 
+    /// Bytes held by the arena vectors and by allocations owned by occupied nodes.
+    pub(super) fn allocated_bytes(&self) -> usize {
+        self.nodes.capacity() * size_of::<ArenaSparseNode>() +
+            self.free.capacity() * size_of::<Index>() +
+            self.blinded.capacity() * size_of::<RlpNode>() +
+            self.blinded_free.capacity() * size_of::<u32>() +
+            self.nodes
+                .iter()
+                .map(|node| match node {
+                    ArenaSparseNode::Leaf { value, .. } => value.capacity(),
+                    ArenaSparseNode::Subtrie(subtrie) => subtrie.estimated_memory_bytes(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+    }
+
     /// Iterates over the occupied slots.
     pub(super) fn iter(&self) -> impl Iterator<Item = (Index, &ArenaSparseNode)> + '_ {
         self.nodes

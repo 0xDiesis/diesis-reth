@@ -9,7 +9,8 @@ use node_arena::{BranchChild, Index, NodeArena};
 use nodes::{ArenaSparseNode, ArenaSparseNodeBranch, ArenaSparseNodeState};
 
 use crate::{
-    LeafLookup, LeafLookupError, LeafUpdate, SparseTrie, SparseTrieUpdates, TrieNodeEpoch,
+    estimated_hash_table_bytes, LeafLookup, LeafLookupError, LeafUpdate, SparseTrie,
+    SparseTrieUpdates, TrieNodeEpoch,
 };
 use alloc::{borrow::Cow, boxed::Box, vec::Vec};
 use alloy_primitives::{keccak256, map::B256Map, B256};
@@ -102,6 +103,27 @@ struct ArenaTrieBuffers {
 }
 
 impl ArenaTrieBuffers {
+    fn allocated_bytes(&self) -> usize {
+        self.cursor.allocated_bytes() +
+            self.rlp_buf.capacity() +
+            self.rlp_node_buf.capacity() * size_of::<RlpNode>() +
+            self.updates.as_ref().map_or(0, |updates| {
+                estimated_hash_table_bytes::<(Nibbles, alloy_trie::BranchNodeCompact)>(
+                    updates.updated_nodes.capacity(),
+                ) + estimated_hash_table_bytes::<Nibbles>(updates.removed_nodes.capacity()) +
+                    updates
+                        .updated_nodes
+                        .values()
+                        .map(|node| {
+                            // Account for shared hash lists in each owning trie.
+                            size_of::<Vec<B256>>() +
+                                2 * size_of::<usize>() +
+                                node.hashes.capacity() * size_of::<B256>()
+                        })
+                        .sum::<usize>()
+            })
+    }
+
     fn clear(&mut self) {
         if let Some(updates) = self.updates.as_mut() {
             updates.clear();
@@ -155,6 +177,13 @@ impl ArenaSparseSubtrie {
             num_leaves: 0,
             num_dirty_leaves: 0,
         })
+    }
+
+    fn estimated_memory_bytes(&self) -> usize {
+        size_of::<Self>() +
+            self.arena.allocated_bytes() +
+            self.buffers.allocated_bytes() +
+            self.required_proofs.capacity() * size_of::<(usize, ArenaRequiredProof)>()
     }
 
     /// Asserts that `num_leaves` and `num_dirty_leaves` match the actual counts in the arena.
@@ -625,6 +654,12 @@ pub struct ArenaParallelSparseTrie {
 }
 
 impl ArenaParallelSparseTrie {
+    /// Estimates bytes occupied by the trie, including allocated arena slots, leaf
+    /// values, boxed subtries and reusable traversal and update buffers.
+    pub fn estimated_memory_bytes(&self) -> usize {
+        size_of::<Self>() + self.upper_arena.allocated_bytes() + self.buffers.allocated_bytes()
+    }
+
     /// Sets the thresholds that control when parallelism is used during operations.
     pub const fn with_parallelism_thresholds(
         mut self,

@@ -37,6 +37,17 @@ pub enum RevealableSparseTrie<T = ArenaParallelSparseTrie> {
     Revealed(Box<T>),
 }
 
+impl RevealableSparseTrie {
+    /// Estimates the bytes owned by the boxed trie, including a blind trie kept for reuse.
+    /// The inline size of this enum is accounted for by its owner.
+    pub fn estimated_memory_bytes(&self) -> usize {
+        match self {
+            Self::Blind(None) => 0,
+            Self::Blind(Some(trie)) | Self::Revealed(trie) => trie.estimated_memory_bytes(),
+        }
+    }
+}
+
 impl<T: Default> Default for RevealableSparseTrie<T> {
     fn default() -> Self {
         Self::Blind(None)

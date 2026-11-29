@@ -1,6 +1,6 @@
 use crate::{
-    traits::SparseTrie as SparseTrieTrait, ArenaParallelSparseTrie, RevealableSparseTrie,
-    TrieNodeEpoch,
+    estimated_hash_table_bytes, traits::SparseTrie as SparseTrieTrait, ArenaParallelSparseTrie,
+    RevealableSparseTrie, TrieNodeEpoch,
 };
 use alloc::vec::Vec;
 use alloy_primitives::{map::B256Map, B256};
@@ -142,6 +142,28 @@ impl<A, S> SparseStateTrie<A, S> {
 }
 
 impl SparseStateTrie {
+    /// Estimates the resident bytes of the account and storage tries, including allocations
+    /// kept for reuse. Deferred proof buffers are owned by the caller after calculation.
+    pub fn estimated_memory_bytes(&self) -> usize {
+        size_of::<Self>() +
+            self.state.estimated_memory_bytes() +
+            self.storage_trie_map_bytes() +
+            self.storage.default_trie.estimated_memory_bytes() +
+            self.storage.cleared_tries.capacity() * size_of::<RevealableSparseTrie>() +
+            self.storage
+                .tries
+                .values()
+                .chain(&self.storage.cleared_tries)
+                .map(RevealableSparseTrie::estimated_memory_bytes)
+                .sum::<usize>()
+    }
+
+    /// Estimates the storage trie map's backing allocation. The boxed tries are counted
+    /// separately so moving a trie out of the map does not lose track of its allocation.
+    pub fn storage_trie_map_bytes(&self) -> usize {
+        estimated_hash_table_bytes::<(B256, RevealableSparseTrie)>(self.storage.tries.capacity())
+    }
+
     /// Create new [`SparseStateTrie`] with the default trie implementation.
     pub fn new() -> Self {
         Self::default()

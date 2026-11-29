@@ -80,6 +80,10 @@ pub(super) struct ArenaCursor {
 }
 
 impl ArenaCursor {
+    pub(super) const fn allocated_bytes(&self) -> usize {
+        self.stack.capacity() * size_of::<ArenaCursorStackEntry>()
+    }
+
     /// Returns the entry at the top of the stack, or `None` if empty.
     pub(super) fn head(&self) -> Option<&ArenaCursorStackEntry> {
         self.stack.last()
