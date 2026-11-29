@@ -14,7 +14,7 @@ use crate::{
 };
 use alloc::{borrow::Cow, boxed::Box, vec::Vec};
 use alloy_primitives::{keccak256, map::B256Map, B256};
-use alloy_trie::TrieMask;
+use alloy_trie::{BranchNodeCompact, TrieMask};
 use core::{cmp::Reverse, mem};
 use rayon::iter::{IntoParallelIterator, IntoParallelRefMutIterator, ParallelIterator};
 use reth_execution_errors::{SparseTrieErrorKind, SparseTrieResult};
@@ -71,7 +71,7 @@ fn compact_arena(arena: &mut NodeArena, root: &mut Index) {
                 new_arena.len(),
                 "compaction must append, the destination doubles as the BFS queue",
             );
-            let ArenaSparseNode::Branch(b) = &mut new_arena[new_idx] else { unreachable!() };
+            let b = new_arena.branch_mut(new_idx);
             b.children[child_pos] = BranchChild::revealed(new_child_idx);
         }
     }
@@ -94,8 +94,8 @@ struct ArenaTrieBuffers {
     /// Reusable cursor for trie traversals.
     cursor: ArenaCursor,
     /// Trie updates built up directly during hashing and structural changes. `Some` when
-    /// tracking updates, `None` otherwise. Initialized alongside `updates` in `set_updates`.
-    updates: Option<SparseTrieUpdates>,
+    /// tracking updates, `None` otherwise.
+    updates: Option<ArenaTrieUpdates>,
     /// Reusable buffer for RLP encoding.
     rlp_buf: Vec<u8>,
     /// Reusable buffer for child `RlpNode`s during hashing.
@@ -104,24 +104,19 @@ struct ArenaTrieBuffers {
 
 impl ArenaTrieBuffers {
     fn allocated_bytes(&self) -> usize {
+        self.scratch_bytes() + self.updates.as_ref().map_or(0, ArenaTrieUpdates::allocated_bytes)
+    }
+
+    const fn scratch_bytes(&self) -> usize {
         self.cursor.allocated_bytes() +
             self.rlp_buf.capacity() +
-            self.rlp_node_buf.capacity() * size_of::<RlpNode>() +
-            self.updates.as_ref().map_or(0, |updates| {
-                estimated_hash_table_bytes::<(Nibbles, alloy_trie::BranchNodeCompact)>(
-                    updates.updated_nodes.capacity(),
-                ) + estimated_hash_table_bytes::<Nibbles>(updates.removed_nodes.capacity()) +
-                    updates
-                        .updated_nodes
-                        .values()
-                        .map(|node| {
-                            // Account for shared hash lists in each owning trie.
-                            size_of::<Vec<B256>>() +
-                                2 * size_of::<usize>() +
-                                node.hashes.capacity() * size_of::<B256>()
-                        })
-                        .sum::<usize>()
-            })
+            self.rlp_node_buf.capacity() * size_of::<RlpNode>()
+    }
+
+    #[cfg(test)]
+    fn allocated_bytes_slow(&self) -> usize {
+        self.scratch_bytes() +
+            self.updates.as_ref().map_or(0, ArenaTrieUpdates::allocated_bytes_slow)
     }
 
     fn clear(&mut self) {
@@ -130,6 +125,73 @@ impl ArenaTrieBuffers {
         }
         self.rlp_buf.clear();
         self.rlp_node_buf.clear();
+    }
+}
+
+/// Pending branch updates and the allocated hash-list bytes they retain.
+#[derive(Debug, Default, Clone)]
+struct ArenaTrieUpdates {
+    updates: SparseTrieUpdates,
+    hash_list_bytes: usize,
+}
+
+impl ArenaTrieUpdates {
+    fn allocated_bytes(&self) -> usize {
+        self.table_bytes() + self.hash_list_bytes
+    }
+
+    fn table_bytes(&self) -> usize {
+        estimated_hash_table_bytes::<(Nibbles, BranchNodeCompact)>(
+            self.updates.updated_nodes.capacity(),
+        ) + estimated_hash_table_bytes::<Nibbles>(self.updates.removed_nodes.capacity())
+    }
+
+    #[cfg(test)]
+    fn allocated_bytes_slow(&self) -> usize {
+        self.table_bytes() +
+            self.updates.updated_nodes.values().map(Self::hash_list_bytes).sum::<usize>()
+    }
+
+    fn hash_list_bytes(node: &BranchNodeCompact) -> usize {
+        // Account for shared hash lists in each owning trie.
+        size_of::<Vec<B256>>() + 2 * size_of::<usize>() + node.hashes.capacity() * size_of::<B256>()
+    }
+
+    fn insert(&mut self, path: Nibbles, node: BranchNodeCompact) {
+        let added = Self::hash_list_bytes(&node);
+        let replaced = self.updates.updated_nodes.insert(path, node);
+        self.hash_list_bytes += added;
+        self.hash_list_bytes -= replaced.as_ref().map_or(0, Self::hash_list_bytes);
+        self.updates.removed_nodes.remove(&path);
+    }
+
+    fn remove(&mut self, path: Nibbles) {
+        let removed = self.updates.updated_nodes.remove(&path);
+        self.hash_list_bytes -= removed.as_ref().map_or(0, Self::hash_list_bytes);
+        self.updates.removed_nodes.insert(path);
+    }
+
+    fn merge(&mut self, src: &mut Self) {
+        // Source insertions cancel destination removals and overwrite destination insertions.
+        for path in src.updates.updated_nodes.keys() {
+            self.updates.removed_nodes.remove(path);
+            self.hash_list_bytes -=
+                self.updates.updated_nodes.get(path).map_or(0, Self::hash_list_bytes);
+        }
+        self.hash_list_bytes += mem::take(&mut src.hash_list_bytes);
+        self.updates.updated_nodes.extend(src.updates.updated_nodes.drain());
+
+        // Source removals cancel destination insertions.
+        for path in &src.updates.removed_nodes {
+            let removed = self.updates.updated_nodes.remove(path);
+            self.hash_list_bytes -= removed.as_ref().map_or(0, Self::hash_list_bytes);
+        }
+        self.updates.removed_nodes.extend(src.updates.removed_nodes.drain());
+    }
+
+    fn clear(&mut self) {
+        self.updates.clear();
+        self.hash_list_bytes = 0;
     }
 }
 
@@ -154,18 +216,19 @@ struct ArenaSparseSubtrie {
     num_leaves: u64,
     /// Number of dirty (modified since last hash) leaves in this subtrie.
     num_dirty_leaves: u64,
+    /// Position of this subtrie's node index in its owning arena's subtrie list.
+    arena_position: usize,
 }
 
 impl ArenaSparseSubtrie {
     /// Creates a new subtrie with a pre-allocated root slot containing
-    /// [`ArenaSparseNode::EmptyRoot`]. The caller must overwrite `subtrie.arena[subtrie.root]`
-    /// before use.
+    /// [`ArenaSparseNode::EmptyRoot`]. The caller replaces this placeholder when wrapping a node.
     fn new(record_updates: bool) -> Box<Self> {
         let mut arena = NodeArena::new();
         let root =
             arena.insert(ArenaSparseNode::EmptyRoot { state: ArenaSparseNodeState::Revealed });
         let buffers = ArenaTrieBuffers {
-            updates: record_updates.then(SparseTrieUpdates::default),
+            updates: record_updates.then(ArenaTrieUpdates::default),
             ..Default::default()
         };
         Box::new(Self {
@@ -176,6 +239,7 @@ impl ArenaSparseSubtrie {
             required_proofs: Vec::new(),
             num_leaves: 0,
             num_dirty_leaves: 0,
+            arena_position: 0,
         })
     }
 
@@ -183,6 +247,14 @@ impl ArenaSparseSubtrie {
         size_of::<Self>() +
             self.arena.allocated_bytes() +
             self.buffers.allocated_bytes() +
+            self.required_proofs.capacity() * size_of::<(usize, ArenaRequiredProof)>()
+    }
+
+    #[cfg(test)]
+    fn estimated_memory_bytes_slow(&self) -> usize {
+        size_of::<Self>() +
+            self.arena.allocated_bytes_slow() +
+            self.buffers.allocated_bytes_slow() +
             self.required_proofs.capacity() * size_of::<(usize, ArenaRequiredProof)>()
     }
 
@@ -273,9 +345,7 @@ impl ArenaSparseSubtrie {
                 );
                 let new_child = new_arena.insert_blinded(rlp_node);
                 marks.mark(new_child);
-                let ArenaSparseNode::Branch(b) = &mut new_arena[parent_new_idx] else {
-                    unreachable!()
-                };
+                let b = new_arena.branch_mut(parent_new_idx);
                 b.children[child_pos] = new_child;
             } else {
                 let child_node = self.arena.drain_node(old_child_idx);
@@ -288,9 +358,7 @@ impl ArenaSparseSubtrie {
                 ) {
                     stack.push(frame);
                 }
-                let ArenaSparseNode::Branch(b) = &mut new_arena[parent_new_idx] else {
-                    unreachable!()
-                };
+                let b = new_arena.branch_mut(parent_new_idx);
                 b.children[child_pos] = BranchChild::revealed(new_child_idx);
             }
         }
@@ -669,6 +737,14 @@ impl ArenaParallelSparseTrie {
         self
     }
 
+    #[cfg(test)]
+    fn assert_estimated_memory_bytes(&self) {
+        let slow = size_of::<Self>() +
+            self.upper_arena.allocated_bytes_slow() +
+            self.buffers.allocated_bytes_slow();
+        assert_eq!(self.estimated_memory_bytes(), slow);
+    }
+
     /// Verifies newly revealed nodes against their blinded references, including extension
     /// children. The caller must authenticate the root of a newly initialized trie separately.
     pub const fn with_verified_reveals(mut self) -> Self {
@@ -702,19 +778,18 @@ impl ArenaParallelSparseTrie {
         trace!(target: TRACE_TARGET, ?child_path, "Wrapping child into subtrie");
         let mut subtrie = ArenaSparseSubtrie::new(self.buffers.updates.is_some());
         subtrie.path = *child_path;
-        let mut root_node =
-            mem::replace(&mut self.upper_arena[child_idx], ArenaSparseNode::TakenSubtrie);
+        let mut root_node = self.upper_arena.replace(child_idx, ArenaSparseNode::TakenSubtrie);
 
         // Migrate any children from the upper arena into the subtrie arena.
         Self::migrate_children(&mut subtrie.arena, &mut self.upper_arena, &mut root_node);
 
-        subtrie.arena[subtrie.root] = root_node;
+        subtrie.arena.replace(subtrie.root, root_node);
         let (leaves, dirty) = Self::count_leaves_and_dirty(&subtrie.arena, subtrie.root);
         subtrie.num_leaves = leaves;
         subtrie.num_dirty_leaves = dirty;
         #[cfg(all(debug_assertions, not(feature = "fuzz")))]
         subtrie.debug_assert_counters();
-        self.upper_arena[child_idx] = ArenaSparseNode::Subtrie(subtrie);
+        self.restore_taken_subtrie(child_idx, subtrie);
     }
 
     /// If the cursor head is a branch, wraps any revealed children that sit at
@@ -776,7 +851,7 @@ impl ArenaParallelSparseTrie {
         self.recycle_subtrie_from_idx(subtrie_idx);
 
         trace!(target: TRACE_TARGET, "Unwrapping empty subtrie, removing child slot");
-        let parent_branch = self.upper_arena[parent_idx].branch_mut();
+        let parent_branch = self.upper_arena.branch_mut(parent_idx);
         let child_idx = BranchChildIdx::new(parent_branch.state_mask, child_nibble)
             .expect("child nibble not found in parent state_mask");
 
@@ -816,7 +891,7 @@ impl ArenaParallelSparseTrie {
             matches!(self.upper_arena[idx], ArenaSparseNode::TakenSubtrie),
             "taken subtrie slot {idx:?} was removed or reused before restoration",
         );
-        self.upper_arena[idx] = ArenaSparseNode::Subtrie(subtrie);
+        self.upper_arena.replace(idx, ArenaSparseNode::Subtrie(subtrie));
     }
 
     /// Handles cascading structural changes on the branch at the cursor head after a child
@@ -848,8 +923,10 @@ impl ArenaParallelSparseTrie {
 
             if count == 0 {
                 if branch_idx == self.root {
-                    self.upper_arena[branch_idx] =
-                        ArenaSparseNode::EmptyRoot { state: ArenaSparseNodeState::Dirty };
+                    self.upper_arena.replace(
+                        branch_idx,
+                        ArenaSparseNode::EmptyRoot { state: ArenaSparseNodeState::Dirty },
+                    );
                     return;
                 }
                 // Remove the empty branch from its parent.
@@ -857,7 +934,7 @@ impl ArenaParallelSparseTrie {
                 cursor.pop(&mut self.upper_arena);
                 self.upper_arena.remove(branch_idx);
                 let parent_idx = cursor.head().expect("cursor is non-empty").index;
-                let parent_branch = self.upper_arena[parent_idx].branch_mut();
+                let parent_branch = self.upper_arena.branch_mut(parent_idx);
                 let child_idx = BranchChildIdx::new(parent_branch.state_mask, branch_nibble)
                     .expect("child nibble not found in parent state_mask");
                 parent_branch.children.remove(child_idx.get());
@@ -892,7 +969,7 @@ impl ArenaParallelSparseTrie {
 
             if is_empty_subtrie {
                 self.recycle_subtrie_from_idx(child_idx);
-                let branch = self.upper_arena[branch_idx].branch_mut();
+                let branch = self.upper_arena.branch_mut(branch_idx);
                 branch.children.remove(0);
                 branch.unset_child_bit(remaining_nibble);
                 branch.state = branch.state.to_dirty();
@@ -913,11 +990,7 @@ impl ArenaParallelSparseTrie {
             // made the path shorter, the subtrie is no longer eligible — unwrap it.
             let child_idx = cursor.head().expect("cursor is non-empty").index;
             if let ArenaSparseNode::Subtrie(_) = &self.upper_arena[child_idx] {
-                let ArenaSparseNode::Subtrie(mut subtrie) =
-                    mem::replace(&mut self.upper_arena[child_idx], ArenaSparseNode::TakenSubtrie)
-                else {
-                    unreachable!()
-                };
+                let mut subtrie = self.upper_arena.take_subtrie(child_idx);
                 Self::migrate_nodes(
                     &mut self.upper_arena,
                     &mut subtrie.arena,
@@ -945,23 +1018,11 @@ impl ArenaParallelSparseTrie {
     /// updates accumulated across multiple `root()` calls within a single block
     /// stay consistent.
     fn merge_subtrie_updates(
-        dst: &mut Option<SparseTrieUpdates>,
-        src: &mut Option<SparseTrieUpdates>,
+        dst: &mut Option<ArenaTrieUpdates>,
+        src: &mut Option<ArenaTrieUpdates>,
     ) {
         if let Some(dst_updates) = dst.as_mut() {
-            let src_updates = src.as_mut().expect("updates are enabled");
-
-            // Source insertions cancel destination removals.
-            for path in src_updates.updated_nodes.keys() {
-                dst_updates.removed_nodes.remove(path);
-            }
-            dst_updates.updated_nodes.extend(src_updates.updated_nodes.drain());
-
-            // Source removals cancel destination insertions.
-            for path in &src_updates.removed_nodes {
-                dst_updates.updated_nodes.remove(path);
-            }
-            dst_updates.removed_nodes.extend(src_updates.removed_nodes.drain());
+            dst_updates.merge(src.as_mut().expect("updates are enabled"));
         }
     }
 
@@ -1032,7 +1093,7 @@ impl ArenaParallelSparseTrie {
                     ArenaSparseNodeState::Dirty => new_epoch,
                 };
                 let rlp_node = RlpNode::word_rlp(&EMPTY_ROOT_HASH);
-                *arena[root].state_mut() =
+                *arena.state_mut(root) =
                     ArenaSparseNodeState::Cached { rlp_node: rlp_node.clone(), epoch: node_epoch };
                 return rlp_node
             }
@@ -1176,7 +1237,7 @@ impl ArenaParallelSparseTrie {
                 "Calculated branch RlpNode",
             );
 
-            let branch = arena[head_idx].branch_mut();
+            let branch = arena.branch_mut(head_idx);
             branch.state = ArenaSparseNodeState::Cached { rlp_node, epoch: node_epoch };
             branch.branch_masks = new_branch_masks;
 
@@ -1188,12 +1249,10 @@ impl ArenaParallelSparseTrie {
 
                 if !logical_path.is_empty() {
                     if !prev_branch_masks.is_empty() && new_branch_masks.is_empty() {
-                        trie_updates.updated_nodes.remove(&logical_path);
-                        trie_updates.removed_nodes.insert(logical_path);
+                        trie_updates.remove(logical_path);
                     } else if !new_branch_masks.is_empty() {
                         let compact = arena[head_idx].branch_ref().branch_node_compact(arena);
-                        trie_updates.updated_nodes.insert(logical_path, compact);
-                        trie_updates.removed_nodes.remove(&logical_path);
+                        trie_updates.insert(logical_path, compact);
                     }
                 }
             }
@@ -1356,8 +1415,7 @@ impl ArenaParallelSparseTrie {
         rlp_buf.clear();
         let rlp_node = LeafNodeRef { key, value }.rlp(rlp_buf);
 
-        *arena[idx].state_mut() =
-            ArenaSparseNodeState::Cached { rlp_node: rlp_node.clone(), epoch };
+        *arena.state_mut(idx) = ArenaSparseNodeState::Cached { rlp_node: rlp_node.clone(), epoch };
         rlp_node_buf.push(rlp_node);
     }
 
@@ -1399,21 +1457,7 @@ impl ArenaParallelSparseTrie {
 
         // Truncate the old child's key/short_key and mark it dirty.
         // Track whether the existing node was not already dirty (a leaf that becomes newly dirty).
-        let newly_dirtied_existing = match &mut arena[old_child_idx] {
-            ArenaSparseNode::Leaf { key, state, .. } => {
-                *key = old_child_suffix;
-                let was_clean = !matches!(state, ArenaSparseNodeState::Dirty);
-                *state = ArenaSparseNodeState::Dirty;
-                was_clean
-            }
-            ArenaSparseNode::Branch(b) => {
-                b.short_key = old_child_suffix;
-                b.state = b.state.to_dirty();
-                // Branches don't contribute to num_dirty_leaves.
-                false
-            }
-            _ => unreachable!("split_and_insert_leaf called on non-Leaf/Branch node"),
-        };
+        let newly_dirtied_existing = arena.set_short_key(old_child_idx, old_child_suffix);
 
         let short_key = new_leaf_path.slice(..diverge_len);
         let new_leaf_nibble = new_leaf_path.get_unchecked(diverge_len);
@@ -1481,11 +1525,14 @@ impl ArenaParallelSparseTrie {
             }
             SeekResult::EmptyRoot => {
                 let head_idx = head.index;
-                arena[head_idx] = ArenaSparseNode::Leaf {
-                    state: ArenaSparseNodeState::Dirty,
-                    key: full_path.slice(cursor.head_path_len()..),
-                    value: value.to_vec(),
-                };
+                arena.replace(
+                    head_idx,
+                    ArenaSparseNode::Leaf {
+                        state: ArenaSparseNodeState::Dirty,
+                        key: full_path.slice(cursor.head_path_len()..),
+                        value: value.to_vec(),
+                    },
+                );
                 (
                     UpsertLeafResult::NewLeaf,
                     SubtrieCounterDeltas { num_leaves_delta: 1, num_dirty_leaves_delta: 1 },
@@ -1494,16 +1541,7 @@ impl ArenaParallelSparseTrie {
             SeekResult::RevealedLeaf => {
                 // RevealedLeaf guarantees the leaf's full path matches the target exactly.
                 let head_idx = head.index;
-                let was_clean =
-                    if let ArenaSparseNode::Leaf { value: v, state, .. } = &mut arena[head_idx] {
-                        v.clear();
-                        v.extend_from_slice(value);
-                        let was_clean = !matches!(state, ArenaSparseNodeState::Dirty);
-                        *state = ArenaSparseNodeState::Dirty;
-                        was_clean
-                    } else {
-                        unreachable!("RevealedLeaf but cursor head is not a leaf")
-                    };
+                let was_clean = arena.update_leaf_value(head_idx, value);
                 (
                     UpsertLeafResult::Updated,
                     SubtrieCounterDeltas {
@@ -1541,7 +1579,7 @@ impl ArenaParallelSparseTrie {
                     value: value.to_vec(),
                 });
 
-                let branch = arena[head_idx].branch_mut();
+                let branch = arena.branch_mut(head_idx);
                 branch.set_child(child_nibble, BranchChild::revealed(new_leaf));
 
                 // Re-seek to position the cursor on the newly inserted leaf.
@@ -1580,7 +1618,7 @@ impl ArenaParallelSparseTrie {
         key: B256,
         full_path: &Nibbles,
         find_result: SeekResult,
-        updates: &mut Option<SparseTrieUpdates>,
+        updates: &mut Option<ArenaTrieUpdates>,
     ) -> (RemoveLeafResult, SubtrieCounterDeltas) {
         match find_result {
             SeekResult::Blinded | SeekResult::RevealedSubtrie => {
@@ -1665,7 +1703,7 @@ impl ArenaParallelSparseTrie {
 
                 // Remove the leaf from the arena and from the parent's children.
                 arena.remove(head_idx);
-                let parent_branch = arena[parent_idx].branch_mut();
+                let parent_branch = arena.branch_mut(parent_idx);
                 parent_branch.remove_child(child_nibble);
 
                 // If the branch now has only one child, collapse it. The blinded sibling
@@ -1768,7 +1806,7 @@ impl ArenaParallelSparseTrie {
         arena: &mut NodeArena,
         cursor: &mut ArenaCursor,
         root: &mut Index,
-        updates: &mut Option<SparseTrieUpdates>,
+        updates: &mut Option<ArenaTrieUpdates>,
     ) -> bool {
         let branch_idx = cursor.head().expect("cursor is non-empty").index;
         let branch_path = cursor.head_path();
@@ -1803,8 +1841,7 @@ impl ArenaParallelSparseTrie {
         {
             let logical_path = cursor.head_logical_branch_path(arena);
             if !logical_path.is_empty() {
-                trie_updates.updated_nodes.remove(&logical_path);
-                trie_updates.removed_nodes.insert(logical_path);
+                trie_updates.remove(logical_path);
             }
         }
 
@@ -1816,48 +1853,22 @@ impl ArenaParallelSparseTrie {
 
         // Prepend the prefix to the child's key/short_key and mark dirty.
         // Track whether a leaf was newly dirtied by this collapse.
-        let newly_dirtied_leaf = match &mut arena[child_idx] {
-            ArenaSparseNode::Leaf { key, state, .. } => {
-                let mut new_key = prefix;
-                new_key.extend(key);
-                *key = new_key;
-                let was_clean = !matches!(state, ArenaSparseNodeState::Dirty);
-                *state = ArenaSparseNodeState::Dirty;
-                was_clean
+        let newly_dirtied_leaf = if let Some(subtrie) = arena.subtrie_mut(child_idx) {
+            subtrie.path = branch_path;
+            prefix.extend(
+                subtrie.arena[subtrie.root]
+                    .short_key()
+                    .expect("subtrie root must be a leaf or branch"),
+            );
+            if subtrie.arena.set_short_key(subtrie.root, prefix) {
+                subtrie.num_dirty_leaves += 1;
             }
-            ArenaSparseNode::Branch(b) => {
-                let mut new_short_key = prefix;
-                new_short_key.extend(&b.short_key);
-                b.short_key = new_short_key;
-                b.state = b.state.to_dirty();
-                false
-            }
-            ArenaSparseNode::Subtrie(subtrie) => {
-                subtrie.path = branch_path;
-                match &mut subtrie.arena[subtrie.root] {
-                    ArenaSparseNode::Branch(b) => {
-                        let mut new_short_key = prefix;
-                        new_short_key.extend(&b.short_key);
-                        b.short_key = new_short_key;
-                        b.state = b.state.to_dirty();
-                    }
-                    ArenaSparseNode::Leaf { key, state, .. } => {
-                        let mut new_key = prefix;
-                        new_key.extend(key);
-                        *key = new_key;
-                        let was_clean = !matches!(state, ArenaSparseNodeState::Dirty);
-                        *state = ArenaSparseNodeState::Dirty;
-                        if was_clean {
-                            subtrie.num_dirty_leaves += 1;
-                        }
-                    }
-                    _ => {
-                        unreachable!("subtrie root must be a Branch or Leaf during collapse_branch")
-                    }
-                }
-                false
-            }
-            _ => unreachable!("remaining child must be Leaf, Branch, or Subtrie"),
+            false
+        } else {
+            prefix.extend(
+                arena[child_idx].short_key().expect("remaining child must be a leaf or branch"),
+            );
+            arena.set_short_key(child_idx, prefix)
         };
 
         // Replace the branch with the remaining child in the grandparent (or root).
@@ -1950,7 +1961,7 @@ impl ArenaParallelSparseTrie {
         Self::migrate_children(dst, src, &mut node);
 
         if let Some(slot) = dst_slot {
-            dst[slot] = node;
+            dst.replace(slot, node);
             slot
         } else {
             dst.insert(node)
@@ -1995,7 +2006,7 @@ impl ArenaParallelSparseTrie {
         let parent_idx = cursor.head().expect("pruned child has parent").index;
         let child_nibble = path.last().expect("non-root child");
         let blinded = arena.insert_blinded(rlp_node);
-        let parent_branch = arena[parent_idx].branch_mut();
+        let parent_branch = arena.branch_mut(parent_idx);
         let child_idx = BranchChildIdx::new(parent_branch.state_mask, child_nibble)
             .expect("child nibble not found in parent state_mask");
         parent_branch.children[child_idx] = blinded;
@@ -2070,7 +2081,7 @@ impl ArenaParallelSparseTrie {
             ArenaSparseNodeState::Cached { rlp_node: cached_rlp, epoch: TrieNodeEpoch::UNMODIFIED };
 
         let child_idx = arena.insert(arena_node);
-        arena[head_idx].branch_mut().children[dense_child_idx] = BranchChild::revealed(child_idx);
+        arena.branch_mut(head_idx).children[dense_child_idx] = BranchChild::revealed(child_idx);
         arena.take_blinded(child);
 
         Ok(Some(child_idx))
@@ -2144,9 +2155,7 @@ impl Default for ArenaParallelSparseTrie {
 impl ArenaParallelSparseTrie {
     /// Hashes a subtrie at `head_idx` and collects its update actions.
     fn update_upper_subtrie(&mut self, head_idx: Index, new_epoch: TrieNodeEpoch) {
-        let ArenaSparseNode::Subtrie(subtrie) = &mut self.upper_arena[head_idx] else {
-            unreachable!()
-        };
+        let subtrie = self.upper_arena.subtrie_mut(head_idx).expect("slot must hold a subtrie");
 
         if !subtrie.arena[subtrie.root].is_cached() {
             subtrie.update_cached_rlp(new_epoch);
@@ -2172,16 +2181,21 @@ impl SparseTrie for ArenaParallelSparseTrie {
         match root {
             TrieNodeV2::EmptyRoot => {
                 trace!(target: TRACE_TARGET, "Setting empty root");
-                self.upper_arena[self.root] =
-                    ArenaSparseNode::EmptyRoot { state: ArenaSparseNodeState::Revealed };
+                self.upper_arena.replace(
+                    self.root,
+                    ArenaSparseNode::EmptyRoot { state: ArenaSparseNodeState::Revealed },
+                );
             }
             TrieNodeV2::Leaf(leaf) => {
                 trace!(target: TRACE_TARGET, key = ?leaf.key, "Setting leaf root");
-                self.upper_arena[self.root] = ArenaSparseNode::Leaf {
-                    state: ArenaSparseNodeState::Revealed,
-                    key: leaf.key,
-                    value: leaf.value,
-                };
+                self.upper_arena.replace(
+                    self.root,
+                    ArenaSparseNode::Leaf {
+                        state: ArenaSparseNodeState::Revealed,
+                        key: leaf.key,
+                        value: leaf.value,
+                    },
+                );
             }
             TrieNodeV2::Branch(branch) => {
                 trace!(target: TRACE_TARGET, state_mask = ?branch.state_mask, num_children = branch.state_mask.count_bits(), "Setting branch root");
@@ -2191,13 +2205,16 @@ impl SparseTrie for ArenaParallelSparseTrie {
                     children.push(child);
                 }
 
-                self.upper_arena[self.root] = ArenaSparseNode::Branch(ArenaSparseNodeBranch {
-                    state: ArenaSparseNodeState::Revealed,
-                    children,
-                    state_mask: branch.state_mask,
-                    short_key: branch.key,
-                    branch_masks: masks.unwrap_or_default(),
-                });
+                self.upper_arena.replace(
+                    self.root,
+                    ArenaSparseNode::Branch(ArenaSparseNodeBranch {
+                        state: ArenaSparseNodeState::Revealed,
+                        children,
+                        state_mask: branch.state_mask,
+                        short_key: branch.key,
+                        branch_masks: masks.unwrap_or_default(),
+                    }),
+                );
             }
             TrieNodeV2::Extension(node) => {
                 return Err(SparseTrieErrorKind::Reveal {
@@ -2214,7 +2231,7 @@ impl SparseTrie for ArenaParallelSparseTrie {
 
     fn set_updates(&mut self, retain_updates: bool) {
         if retain_updates {
-            self.buffers.updates.get_or_insert_with(SparseTrieUpdates::default).clear();
+            self.buffers.updates.get_or_insert_with(ArenaTrieUpdates::default).clear();
         } else {
             self.buffers.updates = None;
         }
@@ -2291,12 +2308,7 @@ impl SparseTrie for ArenaParallelSparseTrie {
                     if num_subtrie_nodes >= threshold {
                         // Take subtrie for parallel reveal.
                         trace!(target: TRACE_TARGET, ?prefix, num_subtrie_nodes, "Taking subtrie for parallel reveal");
-                        let ArenaSparseNode::Subtrie(subtrie) = mem::replace(
-                            &mut self.upper_arena[child_idx],
-                            ArenaSparseNode::TakenSubtrie,
-                        ) else {
-                            unreachable!("RevealedSubtrie must point to a Subtrie node")
-                        };
+                        let subtrie = self.upper_arena.take_subtrie(child_idx);
                         let node_vec: Vec<ProofTrieNodeV2> = (subtrie_start..node_idx)
                             .map(|i| mem::replace(&mut nodes[i], ProofTrieNodeV2::empty()))
                             .collect();
@@ -2304,10 +2316,10 @@ impl SparseTrie for ArenaParallelSparseTrie {
                     } else {
                         // Reveal inline.
                         trace!(target: TRACE_TARGET, ?prefix, num_subtrie_nodes, "Revealing subtrie inline");
-                        let ArenaSparseNode::Subtrie(subtrie) = &mut self.upper_arena[child_idx]
-                        else {
-                            unreachable!("RevealedSubtrie must point to a Subtrie node")
-                        };
+                        let subtrie = self
+                            .upper_arena
+                            .subtrie_mut(child_idx)
+                            .expect("slot must hold a subtrie");
                         let mut subtrie_nodes: Vec<ProofTrieNodeV2> = (subtrie_start..node_idx)
                             .map(|i| mem::replace(&mut nodes[i], ProofTrieNodeV2::empty()))
                             .collect();
@@ -2402,18 +2414,16 @@ impl SparseTrie for ArenaParallelSparseTrie {
         // Count total dirty leaves across all subtries to make one global parallelism decision.
         let mut total_dirty_leaves: u64 = 0;
         let mut taken: Vec<(Index, Box<ArenaSparseSubtrie>)> = Vec::new();
-        for (idx, node) in self.upper_arena.iter_mut() {
-            let ArenaSparseNode::Subtrie(s) = node else { continue };
-            if s.num_dirty_leaves == 0 {
-                continue;
-            }
-            total_dirty_leaves += s.num_dirty_leaves;
-            let ArenaSparseNode::Subtrie(subtrie) =
-                mem::replace(node, ArenaSparseNode::TakenSubtrie)
-            else {
-                unreachable!()
+        // Walk backwards so swap-removal only moves a subtrie we've already checked.
+        for pos in (0..self.upper_arena.subtrie_indices().len()).rev() {
+            let idx = self.upper_arena.subtrie_indices()[pos];
+            let ArenaSparseNode::Subtrie(subtrie) = &self.upper_arena[idx] else {
+                unreachable!("tracked slot must hold a subtrie");
             };
-            taken.push((idx, subtrie));
+            if subtrie.num_dirty_leaves != 0 {
+                total_dirty_leaves += subtrie.num_dirty_leaves;
+                taken.push((idx, self.upper_arena.take_subtrie(idx)));
+            }
         }
 
         // Hash taken subtries in parallel if total dirty leaves meet the threshold.
@@ -2472,7 +2482,7 @@ impl SparseTrie for ArenaParallelSparseTrie {
                     self.buffers.cursor.head_path(),
                     "taken subtrie path mismatch",
                 );
-                self.upper_arena[head_idx] = ArenaSparseNode::Subtrie(subtrie);
+                self.restore_taken_subtrie(head_idx, subtrie);
             }
 
             self.update_upper_subtrie(head_idx, new_epoch);
@@ -2492,19 +2502,22 @@ impl SparseTrie for ArenaParallelSparseTrie {
     }
 
     fn updates_ref(&self) -> Cow<'_, SparseTrieUpdates> {
-        self.buffers
-            .updates
-            .as_ref()
-            .map_or(Cow::Owned(SparseTrieUpdates::default()), Cow::Borrowed)
+        self.buffers.updates.as_ref().map_or_else(
+            || Cow::Owned(SparseTrieUpdates::default()),
+            |updates| Cow::Borrowed(&updates.updates),
+        )
     }
 
     fn take_updates(&mut self) -> SparseTrieUpdates {
         match self.buffers.updates.take() {
-            Some(updates) => {
-                self.buffers.updates = Some(SparseTrieUpdates::with_capacity(
-                    updates.updated_nodes.len(),
-                    updates.removed_nodes.len(),
-                ));
+            Some(ArenaTrieUpdates { updates, .. }) => {
+                self.buffers.updates = Some(ArenaTrieUpdates {
+                    updates: SparseTrieUpdates::with_capacity(
+                        updates.updated_nodes.len(),
+                        updates.removed_nodes.len(),
+                    ),
+                    hash_list_bytes: 0,
+                });
                 updates
             }
             None => SparseTrieUpdates::default(),
@@ -2595,18 +2608,13 @@ impl SparseTrie for ArenaParallelSparseTrie {
                         unreachable!()
                     };
                     if subtrie.num_leaves >= threshold {
-                        let ArenaSparseNode::Subtrie(subtrie) = mem::replace(
-                            &mut self.upper_arena[head_idx],
-                            ArenaSparseNode::TakenSubtrie,
-                        ) else {
-                            unreachable!()
-                        };
+                        let subtrie = self.upper_arena.take_subtrie(head_idx);
                         taken.push((head_idx, subtrie));
                     } else {
-                        let ArenaSparseNode::Subtrie(subtrie) = &mut self.upper_arena[head_idx]
-                        else {
-                            unreachable!()
-                        };
+                        let subtrie = self
+                            .upper_arena
+                            .subtrie_mut(head_idx)
+                            .expect("slot must hold a subtrie");
                         pruned += subtrie.prune(prune_before);
                     }
                 }
@@ -2751,20 +2759,15 @@ impl SparseTrie for ArenaParallelSparseTrie {
                     {
                         // Take subtrie for parallel update.
                         trace!(target: TRACE_TARGET, ?subtrie_root_path, num_subtrie_updates, "Taking subtrie for parallel update");
-                        let ArenaSparseNode::Subtrie(subtrie) = mem::replace(
-                            &mut self.upper_arena[child_idx],
-                            ArenaSparseNode::TakenSubtrie,
-                        ) else {
-                            unreachable!()
-                        };
+                        let subtrie = self.upper_arena.take_subtrie(child_idx);
                         taken.push((child_idx, subtrie, subtrie_start..update_idx));
                     } else {
                         // Update inline.
                         trace!(target: TRACE_TARGET, ?subtrie_root_path, num_subtrie_updates, "Updating subtrie inline");
-                        let ArenaSparseNode::Subtrie(subtrie) = &mut self.upper_arena[child_idx]
-                        else {
-                            unreachable!()
-                        };
+                        let subtrie = self
+                            .upper_arena
+                            .subtrie_mut(child_idx)
+                            .expect("slot must hold a subtrie");
 
                         subtrie.update_leaves(subtrie_updates);
 
@@ -3029,6 +3032,97 @@ mod tests {
         assert!(matches!(cursor.next(&mut arena, |_, _| true), NextResult::Done));
     }
 
+    #[test]
+    fn estimated_memory_bytes_follow_parallel_subtrie_lifecycle() {
+        let mut trie = ArenaParallelSparseTrie::default().with_parallelism_thresholds(
+            ArenaParallelismThresholds {
+                min_dirty_leaves: 1,
+                min_revealed_nodes: 1,
+                min_updates: 1,
+                min_leaves_for_prune: 1,
+            },
+        );
+        trie.set_root(TrieNodeV2::EmptyRoot, None, true).unwrap();
+        trie.assert_estimated_memory_bytes();
+
+        // Leave two depth-two subtries on either side of the root.
+        let [a, b, c, d] = [0x10, 0x11, 0x20, 0x21].map(B256::repeat_byte);
+        let apply = |trie: &mut ArenaParallelSparseTrie, updates: &[(B256, &[u8])]| {
+            let mut updates = updates
+                .iter()
+                .map(|&(key, value)| (key, LeafUpdate::Changed(value.to_vec())))
+                .collect();
+            trie.update_leaves(&mut updates, |key, _| panic!("unexpected proof for {key}"))
+                .unwrap();
+            assert!(updates.is_empty());
+            trie.assert_estimated_memory_bytes();
+        };
+        apply(&mut trie, &[(a, &[1; 8])]);
+        apply(&mut trie, &[(b, &[2; 16]), (c, &[3; 24]), (d, &[4; 32])]);
+        assert_eq!(trie.upper_arena.subtrie_indices().len(), 4);
+        trie.root(epoch(1));
+        trie.assert_estimated_memory_bytes();
+
+        // Update multiple existing subtries in one batch. Shrinking the value does not free
+        // capacity, and a clone may have a different capacity than its source.
+        apply(&mut trie, &[(a, &[5; 128]), (b, &[6; 96]), (c, &[7; 64])]);
+        apply(&mut trie, &[(a, &[8]), (b, &[9])]);
+        trie.clone().assert_estimated_memory_bytes();
+
+        // Removing b collapses the left branch and moves a back into the upper arena.
+        apply(&mut trie, &[(b, &[])]);
+        assert_eq!(trie.upper_arena.subtrie_indices().len(), 2);
+        trie.root(epoch(2));
+        trie.assert_estimated_memory_bytes();
+        trie.take_updates();
+        trie.assert_estimated_memory_bytes();
+
+        assert!(trie.prune(epoch(3)) > 0);
+        assert!(trie.upper_arena.subtrie_indices().is_empty());
+        trie.assert_estimated_memory_bytes();
+        trie.clear();
+        trie.assert_estimated_memory_bytes();
+        assert_eq!(trie.root(epoch(4)), EMPTY_ROOT_HASH);
+    }
+
+    #[test]
+    fn estimated_memory_bytes_follow_branch_update_merges() {
+        let [a, b, c] = [1, 2, 3].map(|nibble| Nibbles::from_nibbles([nibble]));
+        let branch = |capacity| {
+            let mut hashes = Vec::with_capacity(capacity);
+            hashes.push(B256::ZERO);
+            BranchNodeCompact::new(
+                TrieMask::new(1),
+                TrieMask::new(0),
+                TrieMask::new(1),
+                hashes,
+                None,
+            )
+        };
+        let mut parent = ArenaTrieUpdates::default();
+        parent.insert(a, branch(1));
+        parent.insert(b, branch(4));
+        parent.remove(c);
+        let mut child = ArenaTrieUpdates::default();
+        child.insert(a, branch(8));
+        child.remove(b);
+        child.insert(c, branch(1));
+
+        parent.merge(&mut child);
+        assert_eq!(parent.allocated_bytes(), parent.allocated_bytes_slow());
+        assert_eq!(child.allocated_bytes(), child.allocated_bytes_slow());
+        assert_eq!(parent.updates.updated_nodes.len(), 2);
+        assert!(parent.updates.updated_nodes.contains_key(&a));
+        assert!(parent.updates.updated_nodes.contains_key(&c));
+        assert_eq!(parent.updates.removed_nodes.len(), 1);
+        assert!(parent.updates.removed_nodes.contains(&b));
+
+        parent.insert(a, branch(2));
+        assert_eq!(parent.allocated_bytes(), parent.allocated_bytes_slow());
+        parent.clear();
+        assert_eq!(parent.allocated_bytes(), parent.allocated_bytes_slow());
+    }
+
     /// Test harness for proptest-based arena sparse trie testing.
     ///
     /// Wraps [`TrieTestHarness`] and adds `ArenaParallelSparseTrie`-specific helpers for
@@ -3096,6 +3190,7 @@ mod tests {
                     targets.push(ProofV2Target::new(key).with_parent(parent));
                 })
                 .expect("update_leaves should succeed");
+                apst.assert_estimated_memory_bytes();
 
                 if targets.is_empty() {
                     break;
@@ -3103,11 +3198,14 @@ mod tests {
 
                 let (mut proof_nodes, _) = self.proof_v2(&mut targets);
                 apst.reveal_nodes(&mut proof_nodes).expect("reveal_nodes should succeed");
+                apst.assert_estimated_memory_bytes();
             }
 
             // Compute root and take updates from the APST.
             let actual_root = apst.root(epoch(0));
+            apst.assert_estimated_memory_bytes();
             let mut actual_updates = apst.take_updates();
+            apst.assert_estimated_memory_bytes();
 
             // Minimize sparse updates inline (can't use TrieTestHarness::minimize_sparse_updates
             // due to the crate's SparseTrieUpdates being a different type than reth-trie's copy).
@@ -3225,6 +3323,7 @@ mod tests {
             // All nodes were cached at epoch 0, so this maximally prunes the trie before the
             // second update round.
             apst.prune(epoch(1));
+            apst.assert_estimated_memory_bytes();
 
             let changeset2 = build_changeset(harness.storage(), changeset2_new_keys, overlap_pct, delete_pct, &mut rng);
             for (i, (k, v)) in changeset2.iter().enumerate() {

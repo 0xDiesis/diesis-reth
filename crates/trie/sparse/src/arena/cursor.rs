@@ -198,7 +198,7 @@ impl ArenaCursor {
                 _ => false,
             };
             if child_is_dirty {
-                *arena[parent.index].state_mut() = ArenaSparseNodeState::Dirty;
+                *arena.state_mut(parent.index) = ArenaSparseNodeState::Dirty;
             }
         }
 
@@ -257,7 +257,7 @@ impl ArenaCursor {
         let child_nibble =
             child_nibble.expect("if cursor has a parent then the head path can't be empty");
 
-        let parent_branch = arena[parent.index].branch_mut();
+        let parent_branch = arena.branch_mut(parent.index);
         let child_idx = BranchChildIdx::new(parent_branch.state_mask, child_nibble)
             .expect("child nibble not found in parent state_mask");
 

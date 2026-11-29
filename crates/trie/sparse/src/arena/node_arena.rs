@@ -1,10 +1,7 @@
-use super::ArenaSparseNode;
-use alloc::vec::Vec;
-use core::{
-    fmt,
-    ops::{Index as IndexOps, IndexMut},
-};
-use reth_trie_common::RlpNode;
+use super::{ArenaSparseNode, ArenaSparseNodeBranch, ArenaSparseNodeState, ArenaSparseSubtrie};
+use alloc::{boxed::Box, vec::Vec};
+use core::{fmt, mem, ops::Index as IndexOps};
+use reth_trie_common::{Nibbles, RlpNode};
 
 /// Bits per word of a [`BlindedMarks`] bitmap.
 const WORD_BITS: usize = u64::BITS as usize;
@@ -15,18 +12,29 @@ const WORD_BITS: usize = u64::BITS as usize;
 /// behind and pushes the slot onto a LIFO free list. Unlike a slotmap there are no generation
 /// counters, so an index handed out again refers to the new occupant: an index must not be reused
 /// across a removal unless the caller knows nothing was inserted in between.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub(super) struct NodeArena {
     nodes: Vec<ArenaSparseNode>,
     free: Vec<Index>,
     blinded: Vec<RlpNode>,
     blinded_free: Vec<u32>,
+    leaf_value_capacity_bytes: usize,
+    // Only the upper arena owns subtries. Track their live slots so estimates do not scan
+    // tombstones or leaves, and read the subtries themselves after each parallel operation.
+    subtrie_indices: Vec<Index>,
 }
 
 impl NodeArena {
     /// Creates an empty arena.
     pub(super) const fn new() -> Self {
-        Self { nodes: Vec::new(), free: Vec::new(), blinded: Vec::new(), blinded_free: Vec::new() }
+        Self {
+            nodes: Vec::new(),
+            free: Vec::new(),
+            blinded: Vec::new(),
+            blinded_free: Vec::new(),
+            leaf_value_capacity_bytes: 0,
+            subtrie_indices: Vec::new(),
+        }
     }
 
     /// Creates an empty arena with room for `capacity` nodes.
@@ -36,13 +44,129 @@ impl NodeArena {
 
     /// Inserts a node, reusing a free slot when one is available, and returns its index.
     pub(super) fn insert(&mut self, node: ArenaSparseNode) -> Index {
-        if let Some(idx) = self.free.pop() {
+        let idx = if let Some(idx) = self.free.pop() {
             self.nodes[idx.get()] = node;
-            return idx;
-        }
-        let idx = Index::new(self.nodes.len());
-        self.nodes.push(node);
+            idx
+        } else {
+            let idx = Index::new(self.nodes.len());
+            self.nodes.push(node);
+            idx
+        };
+        self.record_insertion(idx);
         idx
+    }
+
+    /// Replaces an occupied node and returns the previous occupant.
+    pub(super) fn replace(&mut self, idx: Index, node: ArenaSparseNode) -> ArenaSparseNode {
+        let old = mem::replace(self.occupied_mut(idx), node);
+        self.record_removal(&old);
+        self.record_insertion(idx);
+        old
+    }
+
+    fn record_insertion(&mut self, idx: Index) {
+        match &mut self.nodes[idx.get()] {
+            ArenaSparseNode::Leaf { value, .. } => {
+                self.leaf_value_capacity_bytes += value.capacity();
+            }
+            ArenaSparseNode::Subtrie(subtrie) => {
+                subtrie.arena_position = self.subtrie_indices.len();
+                self.subtrie_indices.push(idx);
+            }
+            _ => {}
+        }
+    }
+
+    fn record_removal(&mut self, node: &ArenaSparseNode) {
+        match node {
+            ArenaSparseNode::Leaf { value, .. } => {
+                self.leaf_value_capacity_bytes -= value.capacity();
+            }
+            ArenaSparseNode::Subtrie(subtrie) => {
+                let position = subtrie.arena_position;
+                self.subtrie_indices.swap_remove(position);
+                if let Some(&moved) = self.subtrie_indices.get(position) {
+                    self.subtrie_mut(moved)
+                        .expect("tracked slot must hold a subtrie")
+                        .arena_position = position;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Reuses the leaf's value allocation and marks the leaf dirty.
+    ///
+    /// Returns whether the leaf was clean before the update.
+    pub(super) fn update_leaf_value(&mut self, idx: Index, new_value: &[u8]) -> bool {
+        let ArenaSparseNode::Leaf { value, state, .. } = &mut self.nodes[idx.get()] else {
+            unreachable!("leaf update must target a leaf");
+        };
+        let old_capacity = value.capacity();
+        value.clear();
+        value.extend_from_slice(new_value);
+        self.leaf_value_capacity_bytes += value.capacity() - old_capacity;
+        let was_clean = !matches!(state, ArenaSparseNodeState::Dirty);
+        *state = ArenaSparseNodeState::Dirty;
+        was_clean
+    }
+
+    /// Sets a leaf or branch key and marks the node dirty.
+    ///
+    /// Returns whether a leaf became dirty.
+    pub(super) fn set_short_key(&mut self, idx: Index, new_key: Nibbles) -> bool {
+        match self.occupied_mut(idx) {
+            ArenaSparseNode::Leaf { key, state, .. } => {
+                *key = new_key;
+                let was_clean = !matches!(state, ArenaSparseNodeState::Dirty);
+                *state = ArenaSparseNodeState::Dirty;
+                was_clean
+            }
+            ArenaSparseNode::Branch(branch) => {
+                branch.short_key = new_key;
+                branch.state = branch.state.to_dirty();
+                false
+            }
+            _ => unreachable!("short key update must target a leaf or branch"),
+        }
+    }
+
+    /// Returns mutable branch metadata at an occupied branch slot.
+    pub(super) fn branch_mut(&mut self, idx: Index) -> &mut ArenaSparseNodeBranch {
+        self.occupied_mut(idx).branch_mut()
+    }
+
+    /// Returns the state of an occupied empty root, branch, or leaf.
+    pub(super) fn state_mut(&mut self, idx: Index) -> &mut ArenaSparseNodeState {
+        self.occupied_mut(idx).state_mut()
+    }
+
+    /// Returns the subtrie at an occupied slot, or `None` for another node type.
+    pub(super) fn subtrie_mut(&mut self, idx: Index) -> Option<&mut ArenaSparseSubtrie> {
+        match self.occupied_mut(idx) {
+            ArenaSparseNode::Subtrie(subtrie) => Some(subtrie),
+            _ => None,
+        }
+    }
+
+    /// Replaces an attached subtrie with its temporary placeholder.
+    pub(super) fn take_subtrie(&mut self, idx: Index) -> Box<ArenaSparseSubtrie> {
+        let ArenaSparseNode::Subtrie(subtrie) = self.replace(idx, ArenaSparseNode::TakenSubtrie)
+        else {
+            unreachable!("taken slot must hold a subtrie");
+        };
+        subtrie
+    }
+
+    /// Indices of the currently attached subtries, in arbitrary order.
+    pub(super) fn subtrie_indices(&self) -> &[Index] {
+        &self.subtrie_indices
+    }
+
+    fn occupied_mut(&mut self, idx: Index) -> &mut ArenaSparseNode {
+        let node = &mut self.nodes[idx.get()];
+        assert!(!matches!(node, ArenaSparseNode::Free), "indexed a free arena slot");
+        node
     }
 
     /// Removes the node at `idx` without recycling its slot.
@@ -55,8 +179,9 @@ impl NodeArena {
     ///
     /// Panics if the slot is out of bounds or free.
     pub(super) fn drain_node(&mut self, idx: Index) -> ArenaSparseNode {
-        let node = core::mem::replace(&mut self.nodes[idx.get()], ArenaSparseNode::Free);
+        let node = mem::replace(&mut self.nodes[idx.get()], ArenaSparseNode::Free);
         assert!(!matches!(node, ArenaSparseNode::Free), "drained a free arena slot");
+        self.record_removal(&node);
         node
     }
 
@@ -66,7 +191,8 @@ impl NodeArena {
         if matches!(slot, ArenaSparseNode::Free) {
             return None;
         }
-        let node = core::mem::replace(slot, ArenaSparseNode::Free);
+        let node = mem::replace(slot, ArenaSparseNode::Free);
+        self.record_removal(&node);
         self.free.push(idx);
         Some(node)
     }
@@ -90,17 +216,38 @@ impl NodeArena {
         self.nodes.len() - self.free.len()
     }
 
-    /// Bytes held by the arena vectors and by allocations owned by occupied nodes.
+    /// Bytes held by node storage and the allocations owned by occupied nodes.
+    ///
+    /// The upper arena visits at most one attached subtrie per two-nibble prefix.
     pub(super) fn allocated_bytes(&self) -> usize {
+        self.vector_bytes() +
+            self.leaf_value_capacity_bytes +
+            self.subtrie_indices
+                .iter()
+                .map(|&idx| {
+                    let ArenaSparseNode::Subtrie(subtrie) = &self.nodes[idx.get()] else {
+                        unreachable!("tracked slot must hold a subtrie");
+                    };
+                    subtrie.estimated_memory_bytes()
+                })
+                .sum::<usize>()
+    }
+
+    const fn vector_bytes(&self) -> usize {
         self.nodes.capacity() * size_of::<ArenaSparseNode>() +
             self.free.capacity() * size_of::<Index>() +
             self.blinded.capacity() * size_of::<RlpNode>() +
-            self.blinded_free.capacity() * size_of::<u32>() +
+            self.blinded_free.capacity() * size_of::<u32>()
+    }
+
+    #[cfg(test)]
+    pub(super) fn allocated_bytes_slow(&self) -> usize {
+        self.vector_bytes() +
             self.nodes
                 .iter()
                 .map(|node| match node {
                     ArenaSparseNode::Leaf { value, .. } => value.capacity(),
-                    ArenaSparseNode::Subtrie(subtrie) => subtrie.estimated_memory_bytes(),
+                    ArenaSparseNode::Subtrie(subtrie) => subtrie.estimated_memory_bytes_slow(),
                     _ => 0,
                 })
                 .sum::<usize>()
@@ -110,15 +257,6 @@ impl NodeArena {
     pub(super) fn iter(&self) -> impl Iterator<Item = (Index, &ArenaSparseNode)> + '_ {
         self.nodes
             .iter()
-            .enumerate()
-            .filter(|(_, node)| !matches!(node, ArenaSparseNode::Free))
-            .map(|(idx, node)| (Index(idx as u32), node))
-    }
-
-    /// Iterates mutably over the occupied slots.
-    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (Index, &mut ArenaSparseNode)> + '_ {
-        self.nodes
-            .iter_mut()
             .enumerate()
             .filter(|(_, node)| !matches!(node, ArenaSparseNode::Free))
             .map(|(idx, node)| (Index(idx as u32), node))
@@ -207,7 +345,7 @@ impl NodeArena {
                 }
             }
             self.blinded.truncate(next);
-            for (_, node) in self.iter_mut() {
+            for node in &mut self.nodes {
                 if let ArenaSparseNode::Branch(branch) = node {
                     for child in &mut branch.children {
                         if let Some(slot) = child.blinded_slot() {
@@ -259,12 +397,29 @@ impl IndexOps<Index> for NodeArena {
     }
 }
 
-impl IndexMut<Index> for NodeArena {
-    #[inline]
-    fn index_mut(&mut self, idx: Index) -> &mut Self::Output {
-        let node = &mut self.nodes[idx.get()];
-        assert!(!matches!(node, ArenaSparseNode::Free), "indexed a free arena slot");
-        node
+impl Clone for NodeArena {
+    fn clone(&self) -> Self {
+        // Vec cloning can reduce a leaf value's capacity to its length.
+        let mut leaf_value_capacity_bytes = 0;
+        let nodes = self
+            .nodes
+            .iter()
+            .map(|node| {
+                let cloned = node.clone();
+                if let ArenaSparseNode::Leaf { value, .. } = &cloned {
+                    leaf_value_capacity_bytes += value.capacity();
+                }
+                cloned
+            })
+            .collect();
+        Self {
+            nodes,
+            free: self.free.clone(),
+            blinded: self.blinded.clone(),
+            blinded_free: self.blinded_free.clone(),
+            leaf_value_capacity_bytes,
+            subtrie_indices: self.subtrie_indices.clone(),
+        }
     }
 }
 
@@ -390,7 +545,6 @@ fn shrink_excess_capacity<T>(vec: &mut Vec<T>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arena::{ArenaSparseNodeBranch, ArenaSparseNodeState};
     use alloy_primitives::B256;
 
     #[test]
@@ -439,11 +593,11 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "indexed a free arena slot")]
-    fn mutably_indexing_a_free_slot_panics() {
+    fn replacing_a_free_slot_panics() {
         let mut arena = NodeArena::new();
         let idx = arena.insert(ArenaSparseNode::TakenSubtrie);
         arena.remove(idx);
-        arena[idx] = ArenaSparseNode::TakenSubtrie;
+        arena.replace(idx, ArenaSparseNode::TakenSubtrie);
     }
 
     #[test]
@@ -624,6 +778,41 @@ mod tests {
         assert_eq!(branch.children[kept.len()].revealed_index(), Some(leaf));
         assert!(dst.contains_key(leaf));
         assert_eq!(dst.insert_blinded(RlpNode::default()).blinded_slot(), Some(5));
+    }
+
+    #[test]
+    fn allocated_bytes_follow_leaf_capacity_and_slot_reuse() {
+        let leaf = |value| ArenaSparseNode::Leaf {
+            state: ArenaSparseNodeState::Revealed,
+            key: Nibbles::default(),
+            value,
+        };
+        let mut arena = NodeArena::with_capacity(8);
+        let mut value = Vec::with_capacity(64);
+        value.push(1);
+        let idx = arena.insert(leaf(value));
+        assert_eq!(arena.allocated_bytes(), arena.allocated_bytes_slow());
+        assert!(arena.update_leaf_value(idx, &[2; 192]));
+        assert_eq!(arena.allocated_bytes(), arena.allocated_bytes_slow());
+
+        // Updating to a shorter value retains capacity, but cloning and replacement can release it.
+        let grown_bytes = arena.allocated_bytes();
+        assert!(!arena.update_leaf_value(idx, &[3]));
+        assert_eq!(arena.allocated_bytes(), grown_bytes);
+        assert_eq!(arena.allocated_bytes(), arena.allocated_bytes_slow());
+        let cloned = arena.clone();
+        assert_eq!(cloned.allocated_bytes(), cloned.allocated_bytes_slow());
+        assert!(cloned.leaf_value_capacity_bytes < arena.leaf_value_capacity_bytes);
+
+        arena.replace(idx, leaf(alloc::vec![4]));
+        assert_eq!(arena.allocated_bytes(), arena.allocated_bytes_slow());
+        assert!(arena.allocated_bytes() < grown_bytes);
+        arena.remove(idx);
+        assert_eq!(arena.allocated_bytes(), arena.allocated_bytes_slow());
+        assert_eq!(arena.insert(leaf(alloc::vec![5; 32])), idx);
+        assert_eq!(arena.allocated_bytes(), arena.allocated_bytes_slow());
+        arena.drain_node(idx);
+        assert_eq!(arena.allocated_bytes(), arena.allocated_bytes_slow());
     }
 
     fn branch(children: impl IntoIterator<Item = BranchChild>) -> ArenaSparseNode {
