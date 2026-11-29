@@ -284,6 +284,10 @@ async fn check_certified_boundary_flush(child_count: usize) {
             publication
         });
         let publication = drive_writer_fence(&mut harness, tagged).await;
+        let live = &harness.tree.canonical_in_memory_state;
+        assert_eq!(live.get_canonical_head().num_hash(), child_id);
+        assert_eq!(live.get_finalized_num_hash(), Some(child_id));
+        assert_eq!(harness.tree.persistence_state.last_persisted_block, anchor);
         let defer = tokio::spawn(async move {
             publication.defer_persistence().await.unwrap();
             publication

@@ -394,6 +394,76 @@ mod tests {
         check_sparse_carry::<crate::PackedKeyAdapter>(StorageSettings::v2())
     }
 
+    #[test]
+    fn sparse_carry_persists_identical_rows_after_fragmented_proofs(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        type Adapter = crate::PackedKeyAdapter;
+        let reference = create_test_provider_factory();
+        let sparse = create_test_provider_factory();
+        let base = HashedPostState::default().with_accounts(
+            std::iter::once(B256::ZERO)
+                .chain((0..12).map(|depth| {
+                    let mut key = B256::ZERO;
+                    key[depth / 2] = if depth % 2 == 0 { 0x10 } else { 0x01 };
+                    key
+                }))
+                .map(|key| (key, Some(Account { nonce: 1, ..Default::default() }))),
+        );
+        let sorted = base.into_sorted();
+        let mut parent_root = EMPTY_ROOT_HASH;
+        for factory in [&reference, &sparse] {
+            factory.set_storage_settings_cache(StorageSettings::v2());
+            let writer = factory.provider_rw()?;
+            let (root, updates) = reference_root_and_updates::<Adapter>(writer.tx_ref(), &sorted)?;
+            parent_root = root;
+            writer.write_hashed_state(&sorted)?;
+            writer.write_trie_updates_sorted(&updates.into_sorted())?;
+            writer.commit()?;
+        }
+        let parent =
+            SealedHeader::seal_slow(Header { state_root: parent_root, ..Default::default() });
+        let change = HashedPostState::default()
+            .with_accounts([(B256::ZERO, Some(Account { nonce: 2, ..Default::default() }))]);
+        let sorted = change.clone_into_sorted();
+        let reference_writer = reference.provider_rw()?;
+        let candidate_writer = sparse.provider_rw()?;
+        let (root, updates) =
+            reference_root_and_updates::<Adapter>(reference_writer.tx_ref(), &sorted)?;
+        let mut proofs = MultiProofCalculator::new(
+            DatabaseTrieCursorFactory::<_, Adapter>::new(candidate_writer.tx_ref()),
+            DatabaseHashedCursorFactory::new(candidate_writer.tx_ref()),
+            Default::default(),
+            Default::default(),
+        );
+        let mut carry = SparseStateRootCarry::with_max_bytes(1024 * 1024);
+        let candidate = carry
+            .calculate(
+                &parent,
+                1,
+                &change,
+                |targets| {
+                    let mut proof = proofs.multiproof(targets)?;
+                    // Expose one authenticated level at a time to exercise the retry limit.
+                    proof.account_proofs.sort_unstable_by_key(|node| node.path.len());
+                    proof.account_proofs.truncate(1);
+                    Ok(proof)
+                },
+                |_| unreachable!(),
+            )
+            .expect("the deep account path fits within the proof round limit");
+        drop(proofs);
+        assert!(carry.stats().proof_requests > 8);
+        assert_eq!(candidate.state_root, root);
+        reference_writer.write_hashed_state(&sorted)?;
+        reference_writer.write_trie_updates_sorted(&updates.into_sorted())?;
+        candidate_writer.write_hashed_state(&sorted)?;
+        candidate_writer.write_trie_updates_sorted(&candidate.updates.into_sorted())?;
+        reference_writer.commit()?;
+        candidate_writer.commit()?;
+        assert_persisted_tries_equal(reference.provider()?.tx_ref(), sparse.provider()?.tx_ref())?;
+        Ok(())
+    }
+
     fn check_sparse_carry<A: crate::TrieTableAdapter>(
         settings: StorageSettings,
     ) -> Result<(), Box<dyn std::error::Error>> {

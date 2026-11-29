@@ -1507,9 +1507,9 @@ impl PublicationBatch {
                 .unwrap_or(default)
         };
         Self {
-            blocks: setting("DIESIS_RETH_PERSIST_BATCH_BLOCKS", 4, 1..=4),
+            blocks: setting("DIESIS_RETH_PERSIST_BATCH_BLOCKS", 2, 1..=4),
             delay: Duration::from_millis(
-                setting("DIESIS_RETH_PERSIST_FLUSH_MS", 250, 1..=250) as u64
+                setting("DIESIS_RETH_PERSIST_FLUSH_MS", 30, 1..=250) as u64
             ),
         }
     }

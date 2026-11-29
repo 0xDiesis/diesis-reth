@@ -19,13 +19,13 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-const DEFAULT_MAX_BYTES: usize = 96 * 1024 * 1024;
+const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
 // Reserve for arena nodes, hashed child references, leaf values, traversal scratch and vector
 // growth. Charges are deliberately conservative and are not reclaimed until the entry is dropped.
 const BYTES_PER_REVEALED_NODE: usize = 4096;
 const BYTES_PER_INSERTION: usize = 8192;
-const MAX_PROOF_ROUNDS: usize = 8;
-const MAX_RETAINED_PARENTS: usize = 3;
+const MAX_PROOF_ROUNDS: usize = 32;
+const MAX_RETAINED_PARENTS: usize = 4;
 const BLIND_TRIE_BYTES: usize = BYTES_PER_REVEALED_NODE * 2;
 
 /// Retains recent authenticated sparse MPT states for a block producer or verifier.
@@ -34,7 +34,7 @@ const BLIND_TRIE_BYTES: usize = BYTES_PER_REVEALED_NODE * 2;
 /// owns its mutable trie so partial changes are never reused after a failure. Empty children
 /// share their parent's trie. The byte budget covers retained states and the current attempt.
 /// `DIESIS_RETH_SPARSE_MPT_CARRY=false` disables the default instance. The default budget is
-/// 96 MiB unless `DIESIS_RETH_SPARSE_MPT_CARRY_MAX_BYTES` specifies another limit.
+/// 256 MiB unless `DIESIS_RETH_SPARSE_MPT_CARRY_MAX_BYTES` specifies another limit.
 #[derive(Debug)]
 pub struct SparseStateRootCarry {
     max_bytes: usize,
@@ -144,30 +144,29 @@ impl SparseStateRootCarry {
             });
         }
 
-        // Leave space for up to two new nodes per inserted leaf. Keep the exact parent
-        // snapshot for another child when it fits alongside the mutable attempt.
+        // Charge proof nodes and insertions as they are discovered. Existing-key updates need no
+        // insertion reserve, and proof paths can share most of their nodes.
         let keys = post_state.chunking_length().saturating_add(post_state.storages.len());
         let trie_bytes = entry.map_or(BLIND_TRIE_BYTES, |index| self.retained[index].trie.bytes);
-        let attempt_bytes = trie_bytes.saturating_add(keys.saturating_mul(BYTES_PER_INSERTION));
-        if attempt_bytes > self.max_bytes {
+        if trie_bytes > self.max_bytes {
             self.stats.cap_fallbacks += 1;
             return None;
         }
 
         let mut trie = if let Some(index) = entry {
             let entry = self.retained.remove(index).expect("exact parent is retained");
-            if attempt_bytes.saturating_add(trie_bytes) <= self.max_bytes {
+            if trie_bytes <= self.max_bytes - trie_bytes {
                 let trie = Arc::clone(&entry.trie);
+                // Keep the exact parent ahead of older states when the mutable copy grows.
                 self.retained.push_back(entry);
-                reserve(&mut self.retained, attempt_bytes, self.max_bytes);
+                reserve(&mut self.retained, trie_bytes, self.max_bytes);
                 (*trie).clone()
             } else {
                 self.retained.retain(|other| !Arc::ptr_eq(&entry.trie, &other.trie));
-                reserve(&mut self.retained, attempt_bytes, self.max_bytes);
                 Arc::unwrap_or_clone(entry.trie)
             }
         } else {
-            reserve(&mut self.retained, attempt_bytes, self.max_bytes);
+            reserve(&mut self.retained, trie_bytes, self.max_bytes);
             BoundedTrie::default()
         };
         let mut driver = ProofDriver {
@@ -213,6 +212,8 @@ impl SparseStateRootCarry {
         {
             let identity = StateIdentity::new(child, generation);
             self.retained.retain(|entry| entry.identity != identity);
+            // The pending allocation was charged in calculate. Empty children share an
+            // allocation, so promotion only needs to make room for another identity.
             if self.retained.len() == MAX_RETAINED_PARENTS {
                 self.retained.pop_front();
             }
@@ -464,6 +465,8 @@ impl ProofDriver<'_> {
         storage_address: Option<B256>,
         mut updates: B256Map<LeafUpdate>,
     ) -> Result<(), CarryFallback> {
+        // The current misses are batched together. A deletion can then expose a previously
+        // unknown sibling needed to collapse its branch.
         for round in 0..=MAX_PROOF_ROUNDS {
             let mut missing = B256Map::default();
             trie.update_leaves(&mut updates, |key, parent| {
@@ -489,9 +492,6 @@ impl ProofDriver<'_> {
                 .collect();
             targets.sort_unstable_by_key(|target| target.key());
             for batch in targets.chunks(32) {
-                // A target can reveal at most one 64-nibble path and its root.
-                let max_growth = batch.len().saturating_mul(65 * BYTES_PER_REVEALED_NODE);
-                self.reserve_growth(max_growth)?;
                 let targets = if let Some(address) = storage_address {
                     MultiProofTargetsV2 {
                         storage_targets: B256Map::from_iter([(address, batch.to_vec())]),
@@ -510,6 +510,7 @@ impl ProofDriver<'_> {
                 if nodes.is_empty() {
                     return Err(CarryFallback::Proof);
                 }
+                // The proof batch is temporary. Charge its actual nodes before growing the trie.
                 self.charge(nodes.len().saturating_mul(BYTES_PER_REVEALED_NODE))?;
                 trie.reveal_v2_proof_nodes(&mut nodes, true).map_err(|_| CarryFallback::Proof)?;
             }
@@ -532,5 +533,50 @@ fn reserve(retained: &mut VecDeque<RetainedTrie>, attempt_bytes: usize, max_byte
     };
     while attempt_bytes.saturating_add(retained_bytes(retained)) > max_bytes {
         retained.pop_front();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ProofTrieNodeV2;
+    use alloy_consensus::Header;
+
+    #[test]
+    fn active_proof_evicts_the_oldest_unrelated_parent() {
+        let header = |number| {
+            SealedHeader::seal_slow(Header {
+                number,
+                state_root: EMPTY_ROOT_HASH,
+                ..Default::default()
+            })
+        };
+        let mut carry = SparseStateRootCarry::with_max_bytes(5 * BLIND_TRIE_BYTES);
+        for number in 0..3 {
+            carry.retained.push_back(RetainedTrie {
+                identity: StateIdentity::new(&header(number), 1),
+                trie: Arc::new(BoundedTrie::default()),
+            });
+        }
+        let parent = header(1);
+        let other = header(2);
+        let change = HashedPostState::default()
+            .with_accounts([(B256::ZERO, Some(Account { nonce: 1, ..Default::default() }))]);
+        let result = carry.calculate(
+            &parent,
+            1,
+            &change,
+            |_| {
+                Ok(DecodedMultiProofV2 {
+                    account_proofs: vec![ProofTrieNodeV2::empty()],
+                    ..Default::default()
+                })
+            },
+            |_| unreachable!(),
+        );
+        assert!(result.is_some_and(|result| result.warm));
+        assert_eq!(carry.stats().cap_fallbacks, 0);
+        let retained: Vec<_> = carry.retained.iter().map(|entry| entry.identity.hash).collect();
+        assert_eq!(retained, [other.hash(), parent.hash()]);
     }
 }
