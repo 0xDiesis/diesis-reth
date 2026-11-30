@@ -943,6 +943,7 @@ impl EthPoolTransaction for MockTransaction {
     ) -> Option<Recovered<Self::Pooled>> {
         let (tx, signer) = self.into_consensus().into_parts();
         tx.try_into_pooled_eip4844(Arc::unwrap_or_clone(sidecar))
+            .map(PooledTransactionVariant::from)
             .map(|tx| tx.with_signer(signer))
             .ok()
     }
@@ -953,6 +954,7 @@ impl EthPoolTransaction for MockTransaction {
     ) -> Option<Self> {
         let (tx, signer) = tx.into_parts();
         tx.try_into_pooled_eip4844(sidecar)
+            .map(PooledTransactionVariant::from)
             .map(|tx| tx.with_signer(signer))
             .ok()
             .map(Self::from_pooled)

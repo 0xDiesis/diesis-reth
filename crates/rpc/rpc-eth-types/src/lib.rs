@@ -43,6 +43,10 @@ pub use gas_oracle::{
 };
 pub use id_provider::EthSubscriptionIdProvider;
 pub use pending_block::{PendingBlock, PendingBlockEnv, PendingBlockEnvOrigin};
+pub use receipt::{
+    build_diesis_receipt_envelope, DiesisReceiptConverter, DiesisReceiptEnvelope, DiesisRpcNetwork,
+    DiesisRpcReceipt, DiesisRpcTransaction, DiesisTxEnvelope,
+};
 pub use settings::EthApiSettings;
 pub use transaction::TransactionSource;
 pub use tx_forward::ForwardConfig;

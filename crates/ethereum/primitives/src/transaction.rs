@@ -34,14 +34,777 @@ use reth_primitives_traits::{
 };
 
 use crate::{
-    tx_ml_dsa::{TxMlDsa, ML_DSA_TX_TYPE_ID},
+    tx_ml_dsa::{SignedMlDsa, TxMlDsa, ML_DSA_TX_TYPE_ID},
     DiesisTxType,
 };
 
-/// A type alias for [`alloy_consensus::transaction::PooledTransaction`] that's also generic over
-/// blob sidecar.
-pub type PooledTransactionVariant =
-    EthereumTxEnvelope<TxEip4844WithSidecar<BlobTransactionSidecarVariant>>;
+macro_rules! delegate_pooled {
+    ($self:expr => $tx:ident.$method:ident($($arg:expr),*)) => {
+        match $self {
+            Self::Legacy($tx) => $tx.$method($($arg),*),
+            Self::Eip2930($tx) => $tx.$method($($arg),*),
+            Self::Eip1559($tx) => $tx.$method($($arg),*),
+            Self::Eip4844($tx) => $tx.$method($($arg),*),
+            Self::Eip7702($tx) => $tx.$method($($arg),*),
+            Self::MlDsa($tx) => $tx.$method($($arg),*),
+        }
+    };
+}
+
+/// Pooled transaction envelope for Ethereum (`0x0..=0x4`, including EIP-4844 blob sidecars) and
+/// Diesis ML-DSA (`0x70`) transactions.
+///
+/// Used by `eth_sendRawTransaction`, mempool reorg re-injection, pool backup/restore, and devp2p
+/// `PooledTransactions` gossip.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, derive_more::From)]
+#[cfg_attr(any(test, feature = "arbitrary"), derive(arbitrary::Arbitrary))]
+pub enum PooledTransactionVariant {
+    /// Legacy transaction (`0x0`).
+    Legacy(Signed<TxLegacy>),
+    /// EIP-2930 access-list transaction (`0x1`).
+    Eip2930(Signed<TxEip2930>),
+    /// EIP-1559 dynamic-fee transaction (`0x2`).
+    Eip1559(Signed<TxEip1559>),
+    /// EIP-4844 blob transaction with sidecar (`0x3`).
+    Eip4844(Signed<TxEip4844WithSidecar<BlobTransactionSidecarVariant>>),
+    /// EIP-7702 set-code transaction (`0x4`).
+    Eip7702(Signed<TxEip7702>),
+    /// Diesis ML-DSA post-quantum transaction (`0x70`).
+    MlDsa(SignedMlDsa),
+}
+
+impl PooledTransactionVariant {
+    /// Returns the Diesis transaction type.
+    #[inline]
+    pub const fn tx_type(&self) -> DiesisTxType {
+        match self {
+            Self::Legacy(_) => DiesisTxType::Legacy,
+            Self::Eip2930(_) => DiesisTxType::Eip2930,
+            Self::Eip1559(_) => DiesisTxType::Eip1559,
+            Self::Eip4844(_) => DiesisTxType::Eip4844,
+            Self::Eip7702(_) => DiesisTxType::Eip7702,
+            Self::MlDsa(_) => DiesisTxType::MlDsa,
+        }
+    }
+
+    /// Returns the canonical transaction hash.
+    #[inline]
+    pub fn hash(&self) -> &TxHash {
+        self.tx_hash()
+    }
+
+    /// Returns true if this is a legacy transaction.
+    #[inline]
+    pub const fn is_legacy(&self) -> bool {
+        matches!(self, Self::Legacy(_))
+    }
+
+    /// Returns true if this is an EIP-2930 transaction.
+    #[inline]
+    pub const fn is_eip2930(&self) -> bool {
+        matches!(self, Self::Eip2930(_))
+    }
+
+    /// Returns true if this is an EIP-1559 transaction.
+    #[inline]
+    pub const fn is_eip1559(&self) -> bool {
+        matches!(self, Self::Eip1559(_))
+    }
+
+    /// Returns true if this is an EIP-4844 transaction.
+    #[inline]
+    pub const fn is_eip4844(&self) -> bool {
+        matches!(self, Self::Eip4844(_))
+    }
+
+    /// Returns true if this is an EIP-7702 transaction.
+    #[inline]
+    pub const fn is_eip7702(&self) -> bool {
+        matches!(self, Self::Eip7702(_))
+    }
+
+    /// Returns true if this is a Diesis ML-DSA (`0x70`) transaction.
+    #[inline]
+    pub const fn is_ml_dsa(&self) -> bool {
+        matches!(self, Self::MlDsa(_))
+    }
+
+    /// Returns the inner legacy transaction if this is [`Self::Legacy`].
+    #[inline]
+    pub const fn as_legacy(&self) -> Option<&Signed<TxLegacy>> {
+        match self {
+            Self::Legacy(tx) => Some(tx),
+            _ => None,
+        }
+    }
+
+    /// Returns the inner EIP-2930 transaction if this is [`Self::Eip2930`].
+    #[inline]
+    pub const fn as_eip2930(&self) -> Option<&Signed<TxEip2930>> {
+        match self {
+            Self::Eip2930(tx) => Some(tx),
+            _ => None,
+        }
+    }
+
+    /// Returns the inner EIP-1559 transaction if this is [`Self::Eip1559`].
+    #[inline]
+    pub const fn as_eip1559(&self) -> Option<&Signed<TxEip1559>> {
+        match self {
+            Self::Eip1559(tx) => Some(tx),
+            _ => None,
+        }
+    }
+
+    /// Returns the inner EIP-4844 transaction with sidecar if this is [`Self::Eip4844`].
+    #[inline]
+    pub const fn as_eip4844(
+        &self,
+    ) -> Option<&Signed<TxEip4844WithSidecar<BlobTransactionSidecarVariant>>> {
+        match self {
+            Self::Eip4844(tx) => Some(tx),
+            _ => None,
+        }
+    }
+
+    /// Returns the inner EIP-7702 transaction if this is [`Self::Eip7702`].
+    #[inline]
+    pub const fn as_eip7702(&self) -> Option<&Signed<TxEip7702>> {
+        match self {
+            Self::Eip7702(tx) => Some(tx),
+            _ => None,
+        }
+    }
+
+    /// Returns the inner ML-DSA transaction if this is [`Self::MlDsa`].
+    #[inline]
+    pub const fn as_ml_dsa(&self) -> Option<&SignedMlDsa> {
+        match self {
+            Self::MlDsa(tx) => Some(tx),
+            _ => None,
+        }
+    }
+}
+
+impl From<TxMlDsa> for PooledTransactionVariant {
+    fn from(tx: TxMlDsa) -> Self {
+        Self::MlDsa(SignedMlDsa::new_unhashed(tx))
+    }
+}
+
+impl From<EthereumTxEnvelope<TxEip4844WithSidecar<BlobTransactionSidecarVariant>>>
+    for PooledTransactionVariant
+{
+    fn from(
+        value: EthereumTxEnvelope<TxEip4844WithSidecar<BlobTransactionSidecarVariant>>,
+    ) -> Self {
+        match value {
+            EthereumTxEnvelope::Legacy(tx) => Self::Legacy(tx),
+            EthereumTxEnvelope::Eip2930(tx) => Self::Eip2930(tx),
+            EthereumTxEnvelope::Eip1559(tx) => Self::Eip1559(tx),
+            EthereumTxEnvelope::Eip4844(tx) => Self::Eip4844(tx),
+            EthereumTxEnvelope::Eip7702(tx) => Self::Eip7702(tx),
+        }
+    }
+}
+
+impl TryFrom<PooledTransactionVariant>
+    for EthereumTxEnvelope<TxEip4844WithSidecar<BlobTransactionSidecarVariant>>
+{
+    type Error = ValueError<PooledTransactionVariant>;
+
+    fn try_from(value: PooledTransactionVariant) -> Result<Self, Self::Error> {
+        match value {
+            PooledTransactionVariant::Legacy(tx) => Ok(Self::Legacy(tx)),
+            PooledTransactionVariant::Eip2930(tx) => Ok(Self::Eip2930(tx)),
+            PooledTransactionVariant::Eip1559(tx) => Ok(Self::Eip1559(tx)),
+            PooledTransactionVariant::Eip4844(tx) => Ok(Self::Eip4844(tx)),
+            PooledTransactionVariant::Eip7702(tx) => Ok(Self::Eip7702(tx)),
+            PooledTransactionVariant::MlDsa(tx) => Err(ValueError::new_static(
+                PooledTransactionVariant::MlDsa(tx),
+                ML_DSA_NOT_AN_ETHEREUM_ENVELOPE,
+            )),
+        }
+    }
+}
+
+impl Typed2718 for PooledTransactionVariant {
+    fn ty(&self) -> u8 {
+        self.tx_type().ty()
+    }
+}
+
+impl IsTyped2718 for PooledTransactionVariant {
+    fn is_type(type_id: u8) -> bool {
+        type_id == ML_DSA_TX_TYPE_ID ||
+            <EthereumTxEnvelope<TxEip4844WithSidecar<BlobTransactionSidecarVariant>> as IsTyped2718>::is_type(type_id)
+    }
+}
+
+impl TransactionEnvelope for PooledTransactionVariant {
+    type TxType = DiesisTxType;
+
+    fn tx_type(&self) -> Self::TxType {
+        Self::tx_type(self)
+    }
+}
+
+impl alloy_consensus::Transaction for PooledTransactionVariant {
+    fn chain_id(&self) -> Option<ChainId> {
+        delegate_pooled!(self => tx.chain_id())
+    }
+
+    fn nonce(&self) -> u64 {
+        delegate_pooled!(self => tx.nonce())
+    }
+
+    fn gas_limit(&self) -> u64 {
+        delegate_pooled!(self => tx.gas_limit())
+    }
+
+    fn gas_price(&self) -> Option<u128> {
+        delegate_pooled!(self => tx.gas_price())
+    }
+
+    fn max_fee_per_gas(&self) -> u128 {
+        delegate_pooled!(self => tx.max_fee_per_gas())
+    }
+
+    fn max_priority_fee_per_gas(&self) -> Option<u128> {
+        delegate_pooled!(self => tx.max_priority_fee_per_gas())
+    }
+
+    fn max_fee_per_blob_gas(&self) -> Option<u128> {
+        delegate_pooled!(self => tx.max_fee_per_blob_gas())
+    }
+
+    fn priority_fee_or_price(&self) -> u128 {
+        delegate_pooled!(self => tx.priority_fee_or_price())
+    }
+
+    fn effective_gas_price(&self, base_fee: Option<u64>) -> u128 {
+        delegate_pooled!(self => tx.effective_gas_price(base_fee))
+    }
+
+    fn is_dynamic_fee(&self) -> bool {
+        delegate_pooled!(self => tx.is_dynamic_fee())
+    }
+
+    fn kind(&self) -> TxKind {
+        delegate_pooled!(self => tx.kind())
+    }
+
+    fn is_create(&self) -> bool {
+        delegate_pooled!(self => tx.is_create())
+    }
+
+    fn value(&self) -> U256 {
+        delegate_pooled!(self => tx.value())
+    }
+
+    fn input(&self) -> &Bytes {
+        delegate_pooled!(self => tx.input())
+    }
+
+    fn access_list(&self) -> Option<&AccessList> {
+        delegate_pooled!(self => tx.access_list())
+    }
+
+    fn blob_versioned_hashes(&self) -> Option<&[B256]> {
+        delegate_pooled!(self => tx.blob_versioned_hashes())
+    }
+
+    fn authorization_list(&self) -> Option<&[SignedAuthorization]> {
+        delegate_pooled!(self => tx.authorization_list())
+    }
+}
+
+impl Encodable2718 for PooledTransactionVariant {
+    fn type_flag(&self) -> Option<u8> {
+        (!self.is_legacy()).then(|| self.ty())
+    }
+
+    fn encode_2718_len(&self) -> usize {
+        delegate_pooled!(self => tx.encode_2718_len())
+    }
+
+    fn encode_2718(&self, out: &mut dyn BufMut) {
+        delegate_pooled!(self => tx.encode_2718(out))
+    }
+
+    fn trie_hash(&self) -> B256 {
+        *self.tx_hash()
+    }
+}
+
+impl Decodable2718 for PooledTransactionVariant {
+    fn typed_decode(ty: u8, buf: &mut &[u8]) -> Eip2718Result<Self> {
+        if ty == ML_DSA_TX_TYPE_ID {
+            let tx = TxMlDsa::eip2718_decode(buf).map_err(Eip2718Error::RlpError)?;
+            return Ok(Self::MlDsa(SignedMlDsa::new_unhashed(tx)));
+        }
+        EthereumTxEnvelope::<TxEip4844WithSidecar<BlobTransactionSidecarVariant>>::typed_decode(
+            ty, buf,
+        )
+        .map(Self::from)
+    }
+
+    fn fallback_decode(buf: &mut &[u8]) -> Eip2718Result<Self> {
+        EthereumTxEnvelope::<TxEip4844WithSidecar<BlobTransactionSidecarVariant>>::fallback_decode(
+            buf,
+        )
+        .map(Self::from)
+    }
+}
+
+impl Encodable for PooledTransactionVariant {
+    fn encode(&self, out: &mut dyn BufMut) {
+        self.network_encode(out);
+    }
+
+    fn length(&self) -> usize {
+        self.network_len()
+    }
+}
+
+impl Decodable for PooledTransactionVariant {
+    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
+        Self::network_decode(buf).map_err(Into::into)
+    }
+}
+
+impl TxHashRef for PooledTransactionVariant {
+    fn tx_hash(&self) -> &TxHash {
+        match self {
+            Self::Legacy(tx) => tx.hash(),
+            Self::Eip2930(tx) => tx.hash(),
+            Self::Eip1559(tx) => tx.hash(),
+            Self::Eip4844(tx) => tx.hash(),
+            Self::Eip7702(tx) => tx.hash(),
+            Self::MlDsa(tx) => tx.tx_hash(),
+        }
+    }
+}
+
+impl SignerRecoverable for PooledTransactionVariant {
+    fn recover_signer(&self) -> Result<Address, RecoveryError> {
+        match self {
+            Self::Legacy(tx) => SignerRecoverable::recover_signer(tx),
+            Self::Eip2930(tx) => SignerRecoverable::recover_signer(tx),
+            Self::Eip1559(tx) => SignerRecoverable::recover_signer(tx),
+            Self::Eip4844(tx) => SignerRecoverable::recover_signer(tx),
+            Self::Eip7702(tx) => SignerRecoverable::recover_signer(tx),
+            Self::MlDsa(tx) => SignerRecoverable::recover_signer(tx),
+        }
+    }
+
+    fn recover_signer_unchecked(&self) -> Result<Address, RecoveryError> {
+        match self {
+            Self::Legacy(tx) => SignerRecoverable::recover_signer_unchecked(tx),
+            Self::Eip2930(tx) => SignerRecoverable::recover_signer_unchecked(tx),
+            Self::Eip1559(tx) => SignerRecoverable::recover_signer_unchecked(tx),
+            Self::Eip4844(tx) => SignerRecoverable::recover_signer_unchecked(tx),
+            Self::Eip7702(tx) => SignerRecoverable::recover_signer_unchecked(tx),
+            Self::MlDsa(tx) => SignerRecoverable::recover_signer_unchecked(tx),
+        }
+    }
+
+    fn recover_unchecked_with_buf(&self, buf: &mut Vec<u8>) -> Result<Address, RecoveryError> {
+        match self {
+            Self::Legacy(tx) => SignerRecoverable::recover_unchecked_with_buf(tx, buf),
+            Self::Eip2930(tx) => SignerRecoverable::recover_unchecked_with_buf(tx, buf),
+            Self::Eip1559(tx) => SignerRecoverable::recover_unchecked_with_buf(tx, buf),
+            Self::Eip4844(tx) => SignerRecoverable::recover_unchecked_with_buf(tx, buf),
+            Self::Eip7702(tx) => SignerRecoverable::recover_unchecked_with_buf(tx, buf),
+            Self::MlDsa(tx) => SignerRecoverable::recover_unchecked_with_buf(tx, buf),
+        }
+    }
+}
+
+impl InMemorySize for PooledTransactionVariant {
+    fn size(&self) -> usize {
+        delegate_pooled!(self => tx.size())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for PooledTransactionVariant {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::MlDsa(tx) => tx.serialize(serializer),
+            Self::Legacy(tx) => EthereumTxEnvelope::<
+                TxEip4844WithSidecar<BlobTransactionSidecarVariant>,
+            >::Legacy(tx.clone())
+            .serialize(serializer),
+            Self::Eip2930(tx) => EthereumTxEnvelope::<
+                TxEip4844WithSidecar<BlobTransactionSidecarVariant>,
+            >::Eip2930(tx.clone())
+            .serialize(serializer),
+            Self::Eip1559(tx) => EthereumTxEnvelope::<
+                TxEip4844WithSidecar<BlobTransactionSidecarVariant>,
+            >::Eip1559(tx.clone())
+            .serialize(serializer),
+            Self::Eip4844(tx) => EthereumTxEnvelope::<
+                TxEip4844WithSidecar<BlobTransactionSidecarVariant>,
+            >::Eip4844(tx.clone())
+            .serialize(serializer),
+            Self::Eip7702(tx) => EthereumTxEnvelope::<
+                TxEip4844WithSidecar<BlobTransactionSidecarVariant>,
+            >::Eip7702(tx.clone())
+            .serialize(serializer),
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for PooledTransactionVariant {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Helper {
+            MlDsa(SignedMlDsa),
+            Ethereum(EthereumTxEnvelope<TxEip4844WithSidecar<BlobTransactionSidecarVariant>>),
+        }
+
+        match Helper::deserialize(deserializer)? {
+            Helper::MlDsa(tx) => Ok(Self::MlDsa(tx)),
+            Helper::Ethereum(eth) => Ok(Self::from(eth)),
+        }
+    }
+}
+
+/// RPC / consensus transaction envelope supporting both standard Ethereum (`0x0..=0x4`) and
+/// Diesis ML-DSA (`0x70`) transactions.
+///
+/// Use [`DiesisRpcTransaction`] (i.e. `alloy_rpc_types_eth::Transaction<DiesisTxEnvelope>`) when
+/// serving blocks or transactions over RPC so mixed ECDSA + `0x70` blocks serialize cleanly
+/// without failing or mislabeling `0x70` transactions.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, derive_more::From)]
+#[cfg_attr(any(test, feature = "arbitrary"), derive(arbitrary::Arbitrary))]
+pub enum DiesisTxEnvelope {
+    /// Legacy transaction (`0x0`).
+    Legacy(Signed<TxLegacy>),
+    /// EIP-2930 access-list transaction (`0x1`).
+    Eip2930(Signed<TxEip2930>),
+    /// EIP-1559 dynamic-fee transaction (`0x2`).
+    Eip1559(Signed<TxEip1559>),
+    /// EIP-4844 blob transaction variant (`0x3`).
+    Eip4844(Signed<TxEip4844Variant>),
+    /// EIP-7702 set-code transaction (`0x4`).
+    Eip7702(Signed<TxEip7702>),
+    /// Diesis ML-DSA post-quantum transaction (`0x70`).
+    MlDsa(SignedMlDsa),
+}
+
+/// Diesis-aware RPC transaction response supporting Ethereum (`0x0..=0x4`) and ML-DSA (`0x70`).
+#[cfg(feature = "rpc")]
+pub type DiesisRpcTransaction = alloy_rpc_types_eth::Transaction<DiesisTxEnvelope>;
+
+impl DiesisTxEnvelope {
+    /// Returns the Diesis transaction type.
+    #[inline]
+    pub const fn tx_type(&self) -> DiesisTxType {
+        match self {
+            Self::Legacy(_) => DiesisTxType::Legacy,
+            Self::Eip2930(_) => DiesisTxType::Eip2930,
+            Self::Eip1559(_) => DiesisTxType::Eip1559,
+            Self::Eip4844(_) => DiesisTxType::Eip4844,
+            Self::Eip7702(_) => DiesisTxType::Eip7702,
+            Self::MlDsa(_) => DiesisTxType::MlDsa,
+        }
+    }
+
+    /// Returns the canonical transaction hash.
+    #[inline]
+    pub fn hash(&self) -> &TxHash {
+        self.tx_hash()
+    }
+
+    /// Returns true if this is a legacy transaction.
+    #[inline]
+    pub const fn is_legacy(&self) -> bool {
+        matches!(self, Self::Legacy(_))
+    }
+
+    /// Returns true if this is a Diesis ML-DSA (`0x70`) transaction.
+    #[inline]
+    pub const fn is_ml_dsa(&self) -> bool {
+        matches!(self, Self::MlDsa(_))
+    }
+
+    /// Returns the inner ML-DSA transaction if this is [`Self::MlDsa`].
+    #[inline]
+    pub const fn as_ml_dsa(&self) -> Option<&SignedMlDsa> {
+        match self {
+            Self::MlDsa(tx) => Some(tx),
+            _ => None,
+        }
+    }
+}
+
+impl From<EthereumTxEnvelope<TxEip4844Variant>> for DiesisTxEnvelope {
+    fn from(value: EthereumTxEnvelope<TxEip4844Variant>) -> Self {
+        match value {
+            EthereumTxEnvelope::Legacy(tx) => Self::Legacy(tx),
+            EthereumTxEnvelope::Eip2930(tx) => Self::Eip2930(tx),
+            EthereumTxEnvelope::Eip1559(tx) => Self::Eip1559(tx),
+            EthereumTxEnvelope::Eip4844(tx) => Self::Eip4844(tx),
+            EthereumTxEnvelope::Eip7702(tx) => Self::Eip7702(tx),
+        }
+    }
+}
+
+impl TryFrom<DiesisTxEnvelope> for EthereumTxEnvelope<TxEip4844Variant> {
+    type Error = ValueError<DiesisTxEnvelope>;
+
+    fn try_from(value: DiesisTxEnvelope) -> Result<Self, Self::Error> {
+        match value {
+            DiesisTxEnvelope::Legacy(tx) => Ok(Self::Legacy(tx)),
+            DiesisTxEnvelope::Eip2930(tx) => Ok(Self::Eip2930(tx)),
+            DiesisTxEnvelope::Eip1559(tx) => Ok(Self::Eip1559(tx)),
+            DiesisTxEnvelope::Eip4844(tx) => Ok(Self::Eip4844(tx)),
+            DiesisTxEnvelope::Eip7702(tx) => Ok(Self::Eip7702(tx)),
+            DiesisTxEnvelope::MlDsa(tx) => Err(ValueError::new_static(
+                DiesisTxEnvelope::MlDsa(tx),
+                ML_DSA_NOT_AN_ETHEREUM_ENVELOPE,
+            )),
+        }
+    }
+}
+
+impl Typed2718 for DiesisTxEnvelope {
+    fn ty(&self) -> u8 {
+        self.tx_type().ty()
+    }
+}
+
+impl IsTyped2718 for DiesisTxEnvelope {
+    fn is_type(type_id: u8) -> bool {
+        type_id == ML_DSA_TX_TYPE_ID ||
+            <alloy_consensus::TxEnvelope as IsTyped2718>::is_type(type_id)
+    }
+}
+
+impl TransactionEnvelope for DiesisTxEnvelope {
+    type TxType = DiesisTxType;
+
+    fn tx_type(&self) -> Self::TxType {
+        Self::tx_type(self)
+    }
+}
+
+impl alloy_consensus::Transaction for DiesisTxEnvelope {
+    fn chain_id(&self) -> Option<ChainId> {
+        delegate_pooled!(self => tx.chain_id())
+    }
+
+    fn nonce(&self) -> u64 {
+        delegate_pooled!(self => tx.nonce())
+    }
+
+    fn gas_limit(&self) -> u64 {
+        delegate_pooled!(self => tx.gas_limit())
+    }
+
+    fn gas_price(&self) -> Option<u128> {
+        delegate_pooled!(self => tx.gas_price())
+    }
+
+    fn max_fee_per_gas(&self) -> u128 {
+        delegate_pooled!(self => tx.max_fee_per_gas())
+    }
+
+    fn max_priority_fee_per_gas(&self) -> Option<u128> {
+        delegate_pooled!(self => tx.max_priority_fee_per_gas())
+    }
+
+    fn max_fee_per_blob_gas(&self) -> Option<u128> {
+        delegate_pooled!(self => tx.max_fee_per_blob_gas())
+    }
+
+    fn priority_fee_or_price(&self) -> u128 {
+        delegate_pooled!(self => tx.priority_fee_or_price())
+    }
+
+    fn effective_gas_price(&self, base_fee: Option<u64>) -> u128 {
+        delegate_pooled!(self => tx.effective_gas_price(base_fee))
+    }
+
+    fn is_dynamic_fee(&self) -> bool {
+        delegate_pooled!(self => tx.is_dynamic_fee())
+    }
+
+    fn kind(&self) -> TxKind {
+        delegate_pooled!(self => tx.kind())
+    }
+
+    fn is_create(&self) -> bool {
+        delegate_pooled!(self => tx.is_create())
+    }
+
+    fn value(&self) -> U256 {
+        delegate_pooled!(self => tx.value())
+    }
+
+    fn input(&self) -> &Bytes {
+        delegate_pooled!(self => tx.input())
+    }
+
+    fn access_list(&self) -> Option<&AccessList> {
+        delegate_pooled!(self => tx.access_list())
+    }
+
+    fn blob_versioned_hashes(&self) -> Option<&[B256]> {
+        delegate_pooled!(self => tx.blob_versioned_hashes())
+    }
+
+    fn authorization_list(&self) -> Option<&[SignedAuthorization]> {
+        delegate_pooled!(self => tx.authorization_list())
+    }
+}
+
+impl Encodable2718 for DiesisTxEnvelope {
+    fn type_flag(&self) -> Option<u8> {
+        (!self.is_legacy()).then(|| self.ty())
+    }
+
+    fn encode_2718_len(&self) -> usize {
+        delegate_pooled!(self => tx.encode_2718_len())
+    }
+
+    fn encode_2718(&self, out: &mut dyn BufMut) {
+        delegate_pooled!(self => tx.encode_2718(out))
+    }
+
+    fn trie_hash(&self) -> B256 {
+        *self.tx_hash()
+    }
+}
+
+impl Decodable2718 for DiesisTxEnvelope {
+    fn typed_decode(ty: u8, buf: &mut &[u8]) -> Eip2718Result<Self> {
+        if ty == ML_DSA_TX_TYPE_ID {
+            let tx = TxMlDsa::eip2718_decode(buf).map_err(Eip2718Error::RlpError)?;
+            return Ok(Self::MlDsa(SignedMlDsa::new_unhashed(tx)));
+        }
+        EthereumTxEnvelope::<TxEip4844Variant>::typed_decode(ty, buf).map(Self::from)
+    }
+
+    fn fallback_decode(buf: &mut &[u8]) -> Eip2718Result<Self> {
+        EthereumTxEnvelope::<TxEip4844Variant>::fallback_decode(buf).map(Self::from)
+    }
+}
+
+impl Encodable for DiesisTxEnvelope {
+    fn encode(&self, out: &mut dyn BufMut) {
+        self.network_encode(out);
+    }
+
+    fn length(&self) -> usize {
+        self.network_len()
+    }
+}
+
+impl Decodable for DiesisTxEnvelope {
+    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
+        Self::network_decode(buf).map_err(Into::into)
+    }
+}
+
+impl TxHashRef for DiesisTxEnvelope {
+    fn tx_hash(&self) -> &TxHash {
+        match self {
+            Self::Legacy(tx) => tx.hash(),
+            Self::Eip2930(tx) => tx.hash(),
+            Self::Eip1559(tx) => tx.hash(),
+            Self::Eip4844(tx) => tx.hash(),
+            Self::Eip7702(tx) => tx.hash(),
+            Self::MlDsa(tx) => tx.tx_hash(),
+        }
+    }
+}
+
+impl SignerRecoverable for DiesisTxEnvelope {
+    fn recover_signer(&self) -> Result<Address, RecoveryError> {
+        match self {
+            Self::Legacy(tx) => SignerRecoverable::recover_signer(tx),
+            Self::Eip2930(tx) => SignerRecoverable::recover_signer(tx),
+            Self::Eip1559(tx) => SignerRecoverable::recover_signer(tx),
+            Self::Eip4844(tx) => SignerRecoverable::recover_signer(tx),
+            Self::Eip7702(tx) => SignerRecoverable::recover_signer(tx),
+            Self::MlDsa(tx) => SignerRecoverable::recover_signer(tx),
+        }
+    }
+
+    fn recover_signer_unchecked(&self) -> Result<Address, RecoveryError> {
+        match self {
+            Self::Legacy(tx) => SignerRecoverable::recover_signer_unchecked(tx),
+            Self::Eip2930(tx) => SignerRecoverable::recover_signer_unchecked(tx),
+            Self::Eip1559(tx) => SignerRecoverable::recover_signer_unchecked(tx),
+            Self::Eip4844(tx) => SignerRecoverable::recover_signer_unchecked(tx),
+            Self::Eip7702(tx) => SignerRecoverable::recover_signer_unchecked(tx),
+            Self::MlDsa(tx) => SignerRecoverable::recover_signer_unchecked(tx),
+        }
+    }
+
+    fn recover_unchecked_with_buf(&self, buf: &mut Vec<u8>) -> Result<Address, RecoveryError> {
+        match self {
+            Self::Legacy(tx) => SignerRecoverable::recover_unchecked_with_buf(tx, buf),
+            Self::Eip2930(tx) => SignerRecoverable::recover_unchecked_with_buf(tx, buf),
+            Self::Eip1559(tx) => SignerRecoverable::recover_unchecked_with_buf(tx, buf),
+            Self::Eip4844(tx) => SignerRecoverable::recover_unchecked_with_buf(tx, buf),
+            Self::Eip7702(tx) => SignerRecoverable::recover_unchecked_with_buf(tx, buf),
+            Self::MlDsa(tx) => SignerRecoverable::recover_unchecked_with_buf(tx, buf),
+        }
+    }
+}
+
+impl InMemorySize for DiesisTxEnvelope {
+    fn size(&self) -> usize {
+        delegate_pooled!(self => tx.size())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for DiesisTxEnvelope {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::MlDsa(tx) => tx.serialize(serializer),
+            Self::Legacy(tx) => {
+                EthereumTxEnvelope::<TxEip4844Variant>::Legacy(tx.clone()).serialize(serializer)
+            }
+            Self::Eip2930(tx) => {
+                EthereumTxEnvelope::<TxEip4844Variant>::Eip2930(tx.clone()).serialize(serializer)
+            }
+            Self::Eip1559(tx) => {
+                EthereumTxEnvelope::<TxEip4844Variant>::Eip1559(tx.clone()).serialize(serializer)
+            }
+            Self::Eip4844(tx) => {
+                EthereumTxEnvelope::<TxEip4844Variant>::Eip4844(tx.clone()).serialize(serializer)
+            }
+            Self::Eip7702(tx) => {
+                EthereumTxEnvelope::<TxEip4844Variant>::Eip7702(tx.clone()).serialize(serializer)
+            }
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for DiesisTxEnvelope {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Helper {
+            MlDsa(SignedMlDsa),
+            Ethereum(EthereumTxEnvelope<TxEip4844Variant>),
+        }
+
+        match Helper::deserialize(deserializer)? {
+            Helper::MlDsa(tx) => Ok(Self::MlDsa(tx)),
+            Helper::Ethereum(eth) => Ok(Self::from(eth)),
+        }
+    }
+}
 
 macro_rules! delegate {
     ($self:expr => $tx:ident.$method:ident($($arg:expr),*)) => {
@@ -745,6 +1508,55 @@ impl From<alloy_rpc_types_eth::Transaction> for TransactionSigned {
     }
 }
 
+impl From<TransactionSigned> for DiesisTxEnvelope {
+    fn from(value: TransactionSigned) -> Self {
+        let (tx, signature, hash) = value.into_parts();
+        match tx {
+            Transaction::Legacy(tx) => Self::Legacy(Signed::new_unchecked(tx, signature, hash)),
+            Transaction::Eip2930(tx) => Self::Eip2930(Signed::new_unchecked(tx, signature, hash)),
+            Transaction::Eip1559(tx) => Self::Eip1559(Signed::new_unchecked(tx, signature, hash)),
+            Transaction::Eip4844(tx) => {
+                let signed = Signed::new_unchecked(tx, signature, hash);
+                let signed: Signed<TxEip4844Variant> = signed.into();
+                Self::Eip4844(signed)
+            }
+            Transaction::Eip7702(tx) => Self::Eip7702(Signed::new_unchecked(tx, signature, hash)),
+            Transaction::MlDsa(tx) => Self::MlDsa(SignedMlDsa::new_unchecked(tx, hash)),
+        }
+    }
+}
+
+impl From<DiesisTxEnvelope> for TransactionSigned {
+    fn from(value: DiesisTxEnvelope) -> Self {
+        match value {
+            DiesisTxEnvelope::Legacy(tx) => Self::from(tx),
+            DiesisTxEnvelope::Eip2930(tx) => Self::from(tx),
+            DiesisTxEnvelope::Eip1559(tx) => Self::from(tx),
+            DiesisTxEnvelope::Eip4844(tx) => {
+                let (tx, signature, hash) = tx.into_parts();
+                Self::new(Transaction::Eip4844(tx.into()), signature, hash)
+            }
+            DiesisTxEnvelope::Eip7702(tx) => Self::from(tx),
+            DiesisTxEnvelope::MlDsa(tx) => {
+                let (tx, hash) = tx.into_parts();
+                Self::new(Transaction::MlDsa(tx), ml_dsa_dummy_signature(), hash)
+            }
+        }
+    }
+}
+
+// Note: `reth_rpc_traits::FromConsensusTx<TransactionSigned>` is automatically implemented for
+// `DiesisRpcTransaction` (`alloy_rpc_types_eth::Transaction<DiesisTxEnvelope>`) with
+// `Err = Infallible` via the blanket impl in `reth-rpc-traits` because
+// `DiesisTxEnvelope: From<TransactionSigned>`.
+
+#[cfg(feature = "rpc")]
+impl From<DiesisRpcTransaction> for TransactionSigned {
+    fn from(value: DiesisRpcTransaction) -> Self {
+        value.into_inner().into()
+    }
+}
+
 #[cfg(feature = "rpc")]
 impl reth_rpc_traits::SignableTxRequest<TransactionSigned>
     for alloy_rpc_types_eth::TransactionRequest
@@ -769,28 +1581,48 @@ impl reth_rpc_traits::TryIntoSimTx<TransactionSigned> for alloy_rpc_types_eth::T
     }
 }
 
+impl From<PooledTransactionVariant> for TransactionSigned {
+    fn from(value: PooledTransactionVariant) -> Self {
+        match value {
+            PooledTransactionVariant::Legacy(tx) => Self::from(tx),
+            PooledTransactionVariant::Eip2930(tx) => Self::from(tx),
+            PooledTransactionVariant::Eip1559(tx) => Self::from(tx),
+            PooledTransactionVariant::Eip4844(tx) => {
+                let (tx, signature, hash) = tx.into_parts();
+                let (tx, _sidecar) = tx.into_parts();
+                Self::new(Transaction::Eip4844(tx), signature, hash)
+            }
+            PooledTransactionVariant::Eip7702(tx) => Self::from(tx),
+            PooledTransactionVariant::MlDsa(tx) => {
+                let (tx, hash) = tx.into_parts();
+                Self::new(Transaction::MlDsa(tx), ml_dsa_dummy_signature(), hash)
+            }
+        }
+    }
+}
+
 impl TryFrom<TransactionSigned> for PooledTransactionVariant {
     type Error = ValueError<TransactionSigned>;
 
     fn try_from(value: TransactionSigned) -> Result<Self, Self::Error> {
         let (tx, signature, hash) = value.into_parts();
         match tx {
-            Transaction::Legacy(tx) => Ok(Signed::new_unchecked(tx, signature, hash).into()),
-            Transaction::Eip2930(tx) => Ok(Signed::new_unchecked(tx, signature, hash).into()),
-            Transaction::Eip1559(tx) => Ok(Signed::new_unchecked(tx, signature, hash).into()),
-            Transaction::Eip7702(tx) => Ok(Signed::new_unchecked(tx, signature, hash).into()),
+            Transaction::Legacy(tx) => Ok(Self::Legacy(Signed::new_unchecked(tx, signature, hash))),
+            Transaction::Eip2930(tx) => {
+                Ok(Self::Eip2930(Signed::new_unchecked(tx, signature, hash)))
+            }
+            Transaction::Eip1559(tx) => {
+                Ok(Self::Eip1559(Signed::new_unchecked(tx, signature, hash)))
+            }
+            Transaction::Eip7702(tx) => {
+                Ok(Self::Eip7702(Signed::new_unchecked(tx, signature, hash)))
+            }
+            Transaction::MlDsa(tx) => Ok(Self::MlDsa(SignedMlDsa::new_unchecked(tx, hash))),
             Transaction::Eip4844(tx) => {
                 let value = TransactionSigned::new(Transaction::Eip4844(tx), signature, hash);
                 Err(ValueError::new_static(
                     value,
                     "EIP-4844 transaction is missing its blob sidecar",
-                ))
-            }
-            Transaction::MlDsa(tx) => {
-                let value = TransactionSigned::new(Transaction::MlDsa(tx), signature, hash);
-                Err(ValueError::new_static(
-                    value,
-                    "ML-DSA transactions are not representable as pooled Ethereum transactions",
                 ))
             }
         }
@@ -863,7 +1695,7 @@ impl Decodable2718 for TransactionSigned {
     fn typed_decode(ty: u8, buf: &mut &[u8]) -> Eip2718Result<Self> {
         // Handle ML-DSA (0x70) before TxType conversion since TxType has no MlDsa variant.
         if ty == ML_DSA_TX_TYPE_ID {
-            let tx = TxMlDsa::eip2718_decode(buf).map_err(|_| Eip2718Error::UnexpectedType(ty))?;
+            let tx = TxMlDsa::eip2718_decode(buf).map_err(Eip2718Error::RlpError)?;
             return Ok(Self {
                 transaction: Transaction::MlDsa(tx),
                 signature: ml_dsa_dummy_signature(),
@@ -1097,13 +1929,145 @@ mod tests {
     }
 
     #[test]
-    fn ml_dsa_transaction_is_not_poolable() {
-        let tx = Transaction::MlDsa(empty_ml_dsa_transaction());
-        let signed = TransactionSigned::new(tx, Signature::test_signature(), B256::ZERO);
+    fn ml_dsa_transaction_is_poolable_and_roundtrips() {
+        let mut tx = empty_ml_dsa_transaction();
+        tx.pubkey = Bytes::from(vec![0xaa; crate::tx_ml_dsa::ML_DSA_44_PUBKEY_LEN]);
+        tx.sender = Address::from_slice(&keccak256(&tx.pubkey)[12..]);
+        let sender = tx.sender;
+        let signed =
+            TransactionSigned::new(Transaction::MlDsa(tx), Signature::test_signature(), B256::ZERO);
+        let expected_hash = *signed.tx_hash();
 
-        // ML-DSA transactions must be rejected (not panic) when converted for tx-pool gossip.
-        let err = PooledTransactionVariant::try_from(signed).unwrap_err();
-        assert!(matches!(err.value().transaction, Transaction::MlDsa(_)));
+        let pooled = PooledTransactionVariant::try_from(signed.clone())
+            .expect("ML-DSA transactions must convert cleanly to pooled variant");
+        assert!(pooled.is_ml_dsa());
+        assert_eq!(pooled.ty(), ML_DSA_TX_TYPE_ID);
+        assert_eq!(*pooled.tx_hash(), expected_hash);
+        assert_eq!(pooled.recover_signer().unwrap(), sender);
+
+        let encoded = pooled.encoded_2718();
+        assert_eq!(encoded, signed.encoded_2718());
+        let decoded = PooledTransactionVariant::decode_2718_exact(&encoded)
+            .expect("valid raw 0x70 must decode into PooledTransactionVariant");
+        assert_eq!(decoded, pooled);
+
+        let back = TransactionSigned::from(decoded);
+        assert_eq!(back, signed);
+        assert_eq!(*back.tx_hash(), expected_hash);
+    }
+
+    #[test]
+    fn ml_dsa_malformed_decode_returns_rlp_error_not_unexpected_type() {
+        let tx = empty_ml_dsa_transaction();
+        let signed =
+            TransactionSigned::new_unhashed(Transaction::MlDsa(tx), Signature::test_signature());
+        let encoded = signed.encoded_2718();
+        let truncated = &encoded[..encoded.len() - 8];
+
+        let err = TransactionSigned::decode_2718_exact(truncated).unwrap_err();
+        assert!(
+            matches!(err, Eip2718Error::RlpError(_)),
+            "malformed 0x70 body must report RlpError, got {err:?}"
+        );
+
+        let pooled_err = PooledTransactionVariant::decode_2718_exact(truncated).unwrap_err();
+        assert!(
+            matches!(pooled_err, Eip2718Error::RlpError(_)),
+            "malformed 0x70 pooled decode must report RlpError, got {pooled_err:?}"
+        );
+    }
+
+    #[test]
+    fn diesis_tx_envelope_converts_and_roundtrips_ml_dsa() {
+        let mut tx = empty_ml_dsa_transaction();
+        tx.pubkey = Bytes::from(vec![0xaa; crate::tx_ml_dsa::ML_DSA_44_PUBKEY_LEN]);
+        tx.sender = Address::from_slice(&keccak256(&tx.pubkey)[12..]);
+        let signed =
+            TransactionSigned::new_unhashed(Transaction::MlDsa(tx), Signature::test_signature());
+        let expected_hash = *signed.tx_hash();
+
+        let env = DiesisTxEnvelope::from(signed.clone());
+        assert!(env.is_ml_dsa());
+        assert_eq!(env.ty(), ML_DSA_TX_TYPE_ID);
+        assert_eq!(*env.tx_hash(), expected_hash);
+        assert_eq!(TransactionSigned::from(env.clone()), signed);
+
+        #[cfg(feature = "serde")]
+        {
+            let value = serde_json::to_value(&env).unwrap();
+            assert_eq!(value["type"], "0x70");
+            assert_eq!(value["mlDsaLevel"], "0x2c");
+            let decoded: DiesisTxEnvelope = serde_json::from_value(value).unwrap();
+            assert_eq!(decoded, env);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "rpc")]
+    fn diesis_rpc_transaction_converts_mixed_ecdsa_and_ml_dsa_and_roundtrips_json() {
+        use alloy_rpc_types_eth::TransactionInfo;
+        use reth_rpc_traits::FromConsensusTx;
+
+        let eip1559 = TransactionSigned::new_unhashed(
+            Transaction::Eip1559(TxEip1559 {
+                chain_id: 1,
+                nonce: 7,
+                gas_limit: 21_000,
+                max_fee_per_gas: 20,
+                max_priority_fee_per_gas: 2,
+                to: TxKind::Call(Address::with_last_byte(0x11)),
+                value: U256::from(100u64),
+                access_list: AccessList::default(),
+                input: Bytes::new(),
+            }),
+            Signature::test_signature(),
+        );
+        let mut ml_dsa_inner = empty_ml_dsa_transaction();
+        ml_dsa_inner.pubkey = Bytes::from(vec![0xaa; crate::tx_ml_dsa::ML_DSA_44_PUBKEY_LEN]);
+        ml_dsa_inner.sender = Address::from_slice(&keccak256(&ml_dsa_inner.pubkey)[12..]);
+        let ml_dsa_sender = ml_dsa_inner.sender;
+        let ml_dsa = TransactionSigned::new_unhashed(
+            Transaction::MlDsa(ml_dsa_inner),
+            Signature::test_signature(),
+        );
+
+        let info_0 = TransactionInfo {
+            hash: Some(*eip1559.tx_hash()),
+            block_hash: Some(B256::repeat_byte(0x33)),
+            block_number: Some(42),
+            index: Some(0),
+            base_fee: Some(10),
+            block_timestamp: Some(1_700_000_000),
+        };
+        let info_1 = TransactionInfo {
+            hash: Some(*ml_dsa.tx_hash()),
+            block_hash: Some(B256::repeat_byte(0x33)),
+            block_number: Some(42),
+            index: Some(1),
+            base_fee: Some(10),
+            block_timestamp: Some(1_700_000_000),
+        };
+
+        let rpc_0 = DiesisRpcTransaction::from_consensus_tx(
+            eip1559.clone(),
+            Address::with_last_byte(0x99),
+            info_0,
+        )
+        .unwrap();
+        let rpc_1 =
+            DiesisRpcTransaction::from_consensus_tx(ml_dsa.clone(), ml_dsa_sender, info_1).unwrap();
+
+        let json_0 = serde_json::to_value(&rpc_0).unwrap();
+        assert_eq!(json_0["type"], "0x2");
+        let roundtrip_0: DiesisRpcTransaction = serde_json::from_value(json_0).unwrap();
+        assert_eq!(roundtrip_0, rpc_0);
+
+        let json_1 = serde_json::to_value(&rpc_1).unwrap();
+        assert_eq!(json_1["type"], "0x70");
+        assert_eq!(json_1["from"], serde_json::to_value(ml_dsa_sender).unwrap());
+        let roundtrip_1: DiesisRpcTransaction = serde_json::from_value(json_1).unwrap();
+        assert_eq!(roundtrip_1, rpc_1);
+        assert_eq!(TransactionSigned::from(roundtrip_1), ml_dsa);
     }
 
     #[test]

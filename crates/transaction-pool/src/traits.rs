@@ -1600,6 +1600,15 @@ pub trait PoolTransaction:
     fn requires_nonce_check(&self) -> bool {
         true
     }
+
+    /// Returns any transaction-type-specific intrinsic gas surcharge beyond the standard
+    /// Ethereum intrinsic gas calculation (for example, Diesis `0x70` ML-DSA signature
+    /// verification, witness calldata, and key-registry gas).
+    ///
+    /// Defaults to `0` for standard Ethereum transactions.
+    fn extra_intrinsic_gas(&self) -> Result<u64, InvalidPoolTransactionError> {
+        Ok(0)
+    }
 }
 
 /// Super trait for transactions that can be converted to and from Eth transactions intended for the
@@ -1809,6 +1818,17 @@ impl PoolTransaction for EthPooledTransaction {
     fn encoded_length(&self) -> usize {
         self.encoded_length
     }
+
+    fn extra_intrinsic_gas(&self) -> Result<u64, InvalidPoolTransactionError> {
+        if let reth_ethereum_primitives::Transaction::MlDsa(tx) = &**self.transaction.inner() {
+            tx.intrinsic_gas_surcharge().ok_or_else(|| {
+                reth_primitives_traits::transaction::error::InvalidTransactionError::TxTypeNotSupported
+                    .into()
+            })
+        } else {
+            Ok(0)
+        }
+    }
 }
 
 impl<T: Typed2718> Typed2718 for EthPooledTransaction<T> {
@@ -1912,7 +1932,10 @@ impl EthPoolTransaction for EthPooledTransaction {
         sidecar: Arc<BlobTransactionSidecarVariant>,
     ) -> Option<Recovered<Self::Pooled>> {
         self.into_consensus()
-            .try_map(|tx| tx.try_into_pooled_eip4844(Arc::unwrap_or_clone(sidecar)))
+            .try_map(|tx| {
+                tx.try_into_pooled_eip4844(Arc::unwrap_or_clone(sidecar))
+                    .map(PooledTransactionVariant::from)
+            })
             .ok()
     }
 
@@ -1923,6 +1946,7 @@ impl EthPoolTransaction for EthPooledTransaction {
         let (tx, signer) = tx.into_parts();
         tx.try_into_pooled_eip4844(sidecar)
             .ok()
+            .map(PooledTransactionVariant::from)
             .map(|tx| tx.with_signer(signer))
             .map(Self::from_pooled)
     }

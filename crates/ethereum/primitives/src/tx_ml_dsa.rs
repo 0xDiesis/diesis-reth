@@ -11,14 +11,26 @@
 //! - The full public key can be carried on first-use transactions, then omitted on subsequent
 //!   transactions once registry verification can use the cached key.
 
-use alloy_consensus::{SignableTransaction, Signed, Transaction, Typed2718};
-use alloy_eips::eip2930::AccessList;
+use alloc::vec::Vec;
+use alloy_consensus::{
+    transaction::{SignerRecoverable, TxHashRef},
+    SignableTransaction, Signed, Transaction, Typed2718,
+};
+use alloy_eips::{
+    eip2718::{Decodable2718, Eip2718Error, Eip2718Result, Encodable2718, IsTyped2718},
+    eip2930::AccessList,
+};
 use alloy_primitives::{
     bytes::BufMut, keccak256, Address, Bytes, ChainId, Signature, TxHash, TxKind, B256, U256,
 };
 use alloy_rlp::{Decodable, Encodable, Header};
-use core::{fmt, mem};
-use reth_primitives_traits::transaction::signed::RecoveryError;
+use core::{
+    fmt,
+    hash::{Hash, Hasher},
+    mem,
+    ops::Deref,
+};
+use reth_primitives_traits::{sync::OnceLock, transaction::signed::RecoveryError, InMemorySize};
 
 /// Type identifier for ML-DSA post-quantum transactions.
 pub const ML_DSA_TX_TYPE_ID: u8 = 0x70;
@@ -34,6 +46,23 @@ pub const ML_DSA_44_SIGNATURE_LEN: usize = 2420;
 pub const ML_DSA_65_SIGNATURE_LEN: usize = 3309;
 /// ML-DSA-87 signature length in bytes.
 pub const ML_DSA_87_SIGNATURE_LEN: usize = 4627;
+
+/// Verification gas for an ML-DSA-44 transaction signature.
+pub const ML_DSA_44_VERIFY_GAS: u64 = 3_000;
+/// Verification gas for an ML-DSA-65 transaction signature.
+pub const ML_DSA_65_VERIFY_GAS: u64 = 4_500;
+/// Verification gas for an ML-DSA-87 transaction signature.
+pub const ML_DSA_87_VERIFY_GAS: u64 = 6_500;
+/// Base registry write gas for first-use ML-DSA public key registration (2 metadata slots).
+pub const ML_DSA_REGISTRY_WRITE_BASE_GAS: u64 = 40_000;
+/// Per-byte registry write gas for first-use ML-DSA public key registration (`20_000 / 32`).
+pub const ML_DSA_REGISTRY_WRITE_PER_BYTE_GAS: u64 = 625;
+/// Cold `SLOAD` gas charged per storage slot read from the ML-DSA key registry.
+pub const ML_DSA_REGISTRY_SLOAD_GAS: u64 = 2_100;
+/// Witness calldata gas per zero byte in `pubkey` or `ml_dsa_signature`.
+pub const ML_DSA_WITNESS_ZERO_BYTE_GAS: u64 = 4;
+/// Witness calldata gas per non-zero byte in `pubkey` or `ml_dsa_signature`.
+pub const ML_DSA_WITNESS_NONZERO_BYTE_GAS: u64 = 16;
 
 /// How an ML-DSA transaction supplies the public key needed for verification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -91,6 +120,48 @@ pub const fn expected_signature_len(level: u8) -> Option<usize> {
         87 => Some(ML_DSA_87_SIGNATURE_LEN),
         _ => None,
     }
+}
+
+/// Returns the verification gas for an ML-DSA security level.
+pub const fn ml_dsa_verify_gas(level: u8) -> Option<u64> {
+    match level {
+        44 => Some(ML_DSA_44_VERIFY_GAS),
+        65 => Some(ML_DSA_65_VERIFY_GAS),
+        87 => Some(ML_DSA_87_VERIFY_GAS),
+        _ => None,
+    }
+}
+
+/// Returns the first-use key registry write gas for an ML-DSA security level
+/// (`40_000 + 625 * pk_len`).
+pub const fn ml_dsa_registry_write_gas(level: u8) -> Option<u64> {
+    match expected_pubkey_len(level) {
+        Some(pk_len) => Some(
+            ML_DSA_REGISTRY_WRITE_BASE_GAS + ML_DSA_REGISTRY_WRITE_PER_BYTE_GAS * pk_len as u64,
+        ),
+        None => None,
+    }
+}
+
+/// Returns the cached-key registry read gas for an ML-DSA security level
+/// (`(2 + pk_len.div_ceil(32)) * 2_100`).
+pub const fn ml_dsa_registry_read_gas(level: u8) -> Option<u64> {
+    match expected_pubkey_len(level) {
+        Some(pk_len) => Some((2 + pk_len.div_ceil(32) as u64) * ML_DSA_REGISTRY_SLOAD_GAS),
+        None => None,
+    }
+}
+
+/// Returns the calldata gas charged for ML-DSA witness bytes (`pubkey` and `ml_dsa_signature`):
+/// 4 gas per zero byte and 16 gas per non-zero byte.
+pub fn ml_dsa_witness_calldata_gas(pubkey: &[u8], signature: &[u8]) -> u64 {
+    let mut gas = 0u64;
+    for &byte in pubkey.iter().chain(signature.iter()) {
+        let byte_gas =
+            if byte == 0 { ML_DSA_WITNESS_ZERO_BYTE_GAS } else { ML_DSA_WITNESS_NONZERO_BYTE_GAS };
+        gas = gas.saturating_add(byte_gas);
+    }
+    gas
 }
 
 /// An ML-DSA (FIPS 204) post-quantum transaction.
@@ -347,6 +418,21 @@ impl TxMlDsa {
             self.ml_dsa_signature.len()
     }
 
+    /// Returns the ML-DSA intrinsic gas surcharge beyond standard Ethereum intrinsic gas:
+    /// `verify_gas + witness_calldata_gas(pubkey, ml_dsa_signature) + registry_write_or_read_gas`.
+    ///
+    /// Returns `None` if [`Self::ml_dsa_level`] is unsupported.
+    pub fn intrinsic_gas_surcharge(&self) -> Option<u64> {
+        let verify_gas = ml_dsa_verify_gas(self.ml_dsa_level)?;
+        let registry_gas = if self.has_inline_pubkey() {
+            ml_dsa_registry_write_gas(self.ml_dsa_level)?
+        } else {
+            ml_dsa_registry_read_gas(self.ml_dsa_level)?
+        };
+        let witness_gas = ml_dsa_witness_calldata_gas(&self.pubkey, &self.ml_dsa_signature);
+        Some(verify_gas.saturating_add(witness_gas).saturating_add(registry_gas))
+    }
+
     // -----------------------------------------------------------------------
     // Private helpers
     // -----------------------------------------------------------------------
@@ -597,6 +683,374 @@ impl reth_codecs::Compact for TxMlDsa {
         let tx = Self::rlp_decode_fields(&mut body).expect("invalid TxMlDsa compact fields");
         assert!(body.is_empty(), "TxMlDsa compact decode left trailing field bytes");
         (tx, rest)
+    }
+}
+
+/// A signed ML-DSA (`0x70`) transaction paired with its lazily cached transaction hash.
+///
+/// Unlike ECDSA transactions wrapped in [`Signed`], ML-DSA transactions carry their signature
+/// inside [`TxMlDsa::ml_dsa_signature`] and do not have an outer secp256k1 signature.
+#[derive(Debug, Clone, Eq)]
+pub struct SignedMlDsa {
+    hash: OnceLock<TxHash>,
+    tx: TxMlDsa,
+}
+
+impl SignedMlDsa {
+    /// Creates a new [`SignedMlDsa`] with a precomputed hash.
+    ///
+    /// Caution: assumes `hash` equals `tx.tx_hash()`.
+    pub fn new_unchecked(tx: TxMlDsa, hash: TxHash) -> Self {
+        Self { hash: hash.into(), tx }
+    }
+
+    /// Creates a new [`SignedMlDsa`] whose hash is computed lazily on first access.
+    pub const fn new_unhashed(tx: TxMlDsa) -> Self {
+        Self { hash: OnceLock::new(), tx }
+    }
+
+    /// Returns a reference to the inner [`TxMlDsa`].
+    #[inline]
+    pub const fn tx(&self) -> &TxMlDsa {
+        &self.tx
+    }
+
+    /// Consumes `self` and returns the inner [`TxMlDsa`].
+    #[inline]
+    pub fn into_tx(self) -> TxMlDsa {
+        self.tx
+    }
+
+    /// Returns the canonical transaction hash (`keccak256(0x70 || rlp_list([...]))`).
+    #[inline]
+    pub fn hash(&self) -> &TxHash {
+        self.hash.get_or_init(|| self.tx.tx_hash())
+    }
+
+    /// Splits `self` into the inner [`TxMlDsa`] and its canonical transaction hash.
+    pub fn into_parts(self) -> (TxMlDsa, TxHash) {
+        let hash = *self.hash.get_or_init(|| self.tx.tx_hash());
+        (self.tx, hash)
+    }
+}
+
+impl PartialEq for SignedMlDsa {
+    fn eq(&self, other: &Self) -> bool {
+        self.tx == other.tx && self.tx_hash() == other.tx_hash()
+    }
+}
+
+impl Hash for SignedMlDsa {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.tx.hash(state);
+    }
+}
+
+impl Deref for SignedMlDsa {
+    type Target = TxMlDsa;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.tx
+    }
+}
+
+impl AsRef<TxMlDsa> for SignedMlDsa {
+    #[inline]
+    fn as_ref(&self) -> &TxMlDsa {
+        &self.tx
+    }
+}
+
+impl From<TxMlDsa> for SignedMlDsa {
+    #[inline]
+    fn from(tx: TxMlDsa) -> Self {
+        Self::new_unhashed(tx)
+    }
+}
+
+impl From<SignedMlDsa> for TxMlDsa {
+    #[inline]
+    fn from(value: SignedMlDsa) -> Self {
+        value.tx
+    }
+}
+
+impl TxHashRef for SignedMlDsa {
+    #[inline]
+    fn tx_hash(&self) -> &TxHash {
+        self.hash()
+    }
+}
+
+impl Typed2718 for SignedMlDsa {
+    #[inline]
+    fn ty(&self) -> u8 {
+        ML_DSA_TX_TYPE_ID
+    }
+}
+
+impl IsTyped2718 for SignedMlDsa {
+    #[inline]
+    fn is_type(type_id: u8) -> bool {
+        type_id == ML_DSA_TX_TYPE_ID
+    }
+}
+
+impl Transaction for SignedMlDsa {
+    #[inline]
+    fn chain_id(&self) -> Option<ChainId> {
+        self.tx.chain_id()
+    }
+
+    #[inline]
+    fn nonce(&self) -> u64 {
+        self.tx.nonce()
+    }
+
+    #[inline]
+    fn gas_limit(&self) -> u64 {
+        self.tx.gas_limit()
+    }
+
+    #[inline]
+    fn gas_price(&self) -> Option<u128> {
+        self.tx.gas_price()
+    }
+
+    #[inline]
+    fn max_fee_per_gas(&self) -> u128 {
+        self.tx.max_fee_per_gas()
+    }
+
+    #[inline]
+    fn max_priority_fee_per_gas(&self) -> Option<u128> {
+        self.tx.max_priority_fee_per_gas()
+    }
+
+    #[inline]
+    fn max_fee_per_blob_gas(&self) -> Option<u128> {
+        self.tx.max_fee_per_blob_gas()
+    }
+
+    #[inline]
+    fn priority_fee_or_price(&self) -> u128 {
+        self.tx.priority_fee_or_price()
+    }
+
+    #[inline]
+    fn effective_gas_price(&self, base_fee: Option<u64>) -> u128 {
+        self.tx.effective_gas_price(base_fee)
+    }
+
+    #[inline]
+    fn is_dynamic_fee(&self) -> bool {
+        self.tx.is_dynamic_fee()
+    }
+
+    #[inline]
+    fn kind(&self) -> TxKind {
+        self.tx.kind()
+    }
+
+    #[inline]
+    fn is_create(&self) -> bool {
+        self.tx.is_create()
+    }
+
+    #[inline]
+    fn value(&self) -> U256 {
+        self.tx.value()
+    }
+
+    #[inline]
+    fn input(&self) -> &Bytes {
+        self.tx.input()
+    }
+
+    #[inline]
+    fn access_list(&self) -> Option<&AccessList> {
+        self.tx.access_list()
+    }
+
+    #[inline]
+    fn blob_versioned_hashes(&self) -> Option<&[B256]> {
+        self.tx.blob_versioned_hashes()
+    }
+
+    #[inline]
+    fn authorization_list(&self) -> Option<&[alloy_eips::eip7702::SignedAuthorization]> {
+        self.tx.authorization_list()
+    }
+}
+
+impl Encodable2718 for SignedMlDsa {
+    #[inline]
+    fn type_flag(&self) -> Option<u8> {
+        Some(ML_DSA_TX_TYPE_ID)
+    }
+
+    #[inline]
+    fn encode_2718_len(&self) -> usize {
+        self.tx.eip2718_encoded_length()
+    }
+
+    #[inline]
+    fn encode_2718(&self, out: &mut dyn BufMut) {
+        self.tx.eip2718_encode(out);
+    }
+
+    #[inline]
+    fn trie_hash(&self) -> B256 {
+        *self.tx_hash()
+    }
+}
+
+impl Decodable2718 for SignedMlDsa {
+    fn typed_decode(ty: u8, buf: &mut &[u8]) -> Eip2718Result<Self> {
+        if ty != ML_DSA_TX_TYPE_ID {
+            return Err(Eip2718Error::UnexpectedType(ty));
+        }
+        let tx = TxMlDsa::eip2718_decode(buf).map_err(Eip2718Error::RlpError)?;
+        Ok(Self::new_unhashed(tx))
+    }
+
+    fn fallback_decode(_buf: &mut &[u8]) -> Eip2718Result<Self> {
+        Err(Eip2718Error::UnexpectedType(0))
+    }
+}
+
+impl Encodable for SignedMlDsa {
+    #[inline]
+    fn encode(&self, out: &mut dyn BufMut) {
+        self.network_encode(out);
+    }
+
+    #[inline]
+    fn length(&self) -> usize {
+        self.network_len()
+    }
+}
+
+impl Decodable for SignedMlDsa {
+    #[inline]
+    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
+        Self::network_decode(buf).map_err(Into::into)
+    }
+}
+
+impl SignerRecoverable for SignedMlDsa {
+    #[inline]
+    fn recover_signer(&self) -> Result<Address, RecoveryError> {
+        self.tx.declared_sender()
+    }
+
+    #[inline]
+    fn recover_signer_unchecked(&self) -> Result<Address, RecoveryError> {
+        self.tx.declared_sender()
+    }
+
+    #[inline]
+    fn recover_unchecked_with_buf(&self, _buf: &mut Vec<u8>) -> Result<Address, RecoveryError> {
+        self.tx.declared_sender()
+    }
+}
+
+impl InMemorySize for SignedMlDsa {
+    #[inline]
+    fn size(&self) -> usize {
+        self.tx.size() + mem::size_of::<OnceLock<TxHash>>()
+    }
+}
+
+#[cfg(any(test, feature = "arbitrary"))]
+impl<'a> arbitrary::Arbitrary<'a> for SignedMlDsa {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        Ok(Self::new_unhashed(TxMlDsa::arbitrary(u)?))
+    }
+}
+
+#[cfg(feature = "serde")]
+mod signed_ml_dsa_serde {
+    use super::*;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SignedMlDsaSerdeHelper {
+        #[serde(rename = "type", with = "alloy_serde::quantity")]
+        ty: u8,
+        #[serde(with = "alloy_serde::quantity")]
+        chain_id: ChainId,
+        #[serde(with = "alloy_serde::quantity")]
+        nonce: u64,
+        #[serde(with = "alloy_serde::quantity")]
+        max_priority_fee_per_gas: u128,
+        #[serde(with = "alloy_serde::quantity")]
+        max_fee_per_gas: u128,
+        #[serde(with = "alloy_serde::quantity", rename = "gas", alias = "gasLimit")]
+        gas_limit: u64,
+        #[serde(default)]
+        to: TxKind,
+        value: U256,
+        input: Bytes,
+        #[serde(deserialize_with = "alloy_serde::null_as_default")]
+        access_list: AccessList,
+        sender: Address,
+        #[serde(with = "alloy_serde::quantity")]
+        ml_dsa_level: u8,
+        pubkey: Bytes,
+        ml_dsa_signature: Bytes,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hash: Option<TxHash>,
+    }
+
+    impl Serialize for SignedMlDsa {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let helper = SignedMlDsaSerdeHelper {
+                ty: ML_DSA_TX_TYPE_ID,
+                chain_id: self.tx.chain_id,
+                nonce: self.tx.nonce,
+                max_priority_fee_per_gas: self.tx.max_priority_fee_per_gas,
+                max_fee_per_gas: self.tx.max_fee_per_gas,
+                gas_limit: self.tx.gas_limit,
+                to: self.tx.to,
+                value: self.tx.value,
+                input: self.tx.input.clone(),
+                access_list: self.tx.access_list.clone(),
+                sender: self.tx.sender,
+                ml_dsa_level: self.tx.ml_dsa_level,
+                pubkey: self.tx.pubkey.clone(),
+                ml_dsa_signature: self.tx.ml_dsa_signature.clone(),
+                hash: Some(*self.tx_hash()),
+            };
+            helper.serialize(serializer)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for SignedMlDsa {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let helper = SignedMlDsaSerdeHelper::deserialize(deserializer)?;
+            if helper.ty != ML_DSA_TX_TYPE_ID {
+                return Err(serde::de::Error::custom("unexpected transaction type for ML-DSA"));
+            }
+            let tx = TxMlDsa {
+                chain_id: helper.chain_id,
+                nonce: helper.nonce,
+                max_priority_fee_per_gas: helper.max_priority_fee_per_gas,
+                max_fee_per_gas: helper.max_fee_per_gas,
+                gas_limit: helper.gas_limit,
+                to: helper.to,
+                value: helper.value,
+                input: helper.input,
+                access_list: helper.access_list,
+                sender: helper.sender,
+                ml_dsa_level: helper.ml_dsa_level,
+                pubkey: helper.pubkey,
+                ml_dsa_signature: helper.ml_dsa_signature,
+            };
+            Ok(Self::new_unhashed(tx))
+        }
     }
 }
 
@@ -948,5 +1402,78 @@ mod tests {
                 )))
             );
         }
+    }
+
+    #[test]
+    fn intrinsic_gas_surcharge_matches_inline_and_cached_formulas() {
+        for (level, pk_len, sig_len, verify_gas, write_gas, read_gas) in [
+            (44u8, ML_DSA_44_PUBKEY_LEN, ML_DSA_44_SIGNATURE_LEN, 3_000u64, 860_000u64, 90_300u64),
+            (
+                65u8,
+                ML_DSA_65_PUBKEY_LEN,
+                ML_DSA_65_SIGNATURE_LEN,
+                4_500u64,
+                1_260_000u64,
+                132_300u64,
+            ),
+            (
+                87u8,
+                ML_DSA_87_PUBKEY_LEN,
+                ML_DSA_87_SIGNATURE_LEN,
+                6_500u64,
+                1_660_000u64,
+                174_300u64,
+            ),
+        ] {
+            assert_eq!(ml_dsa_verify_gas(level), Some(verify_gas));
+            assert_eq!(ml_dsa_registry_write_gas(level), Some(write_gas));
+            assert_eq!(ml_dsa_registry_read_gas(level), Some(read_gas));
+
+            // Inline pubkey (all non-zero) + signature (half zero, half non-zero).
+            let mut sig = vec![0xbb; sig_len];
+            for byte in sig.iter_mut().take(100) {
+                *byte = 0;
+            }
+            let expected_inline_witness =
+                pk_len as u64 * 16 + 100 * 4 + (sig_len as u64 - 100) * 16;
+            let expected_cached_witness = 100 * 4 + (sig_len as u64 - 100) * 16;
+
+            let mut tx = sample_tx();
+            tx.ml_dsa_level = level;
+            tx.pubkey = Bytes::from(vec![0xaa; pk_len]);
+            tx.ml_dsa_signature = Bytes::from(sig);
+            assert_eq!(
+                tx.intrinsic_gas_surcharge(),
+                Some(verify_gas + expected_inline_witness + write_gas)
+            );
+
+            tx.pubkey = Bytes::new();
+            assert_eq!(
+                tx.intrinsic_gas_surcharge(),
+                Some(verify_gas + expected_cached_witness + read_gas)
+            );
+        }
+
+        let mut bad = sample_tx();
+        bad.ml_dsa_level = 99;
+        assert_eq!(bad.intrinsic_gas_surcharge(), None);
+    }
+
+    #[test]
+    fn signed_ml_dsa_2718_and_rlp_roundtrip() {
+        let tx = inline_key_tx_bound_to_its_address();
+        let signed = SignedMlDsa::new_unhashed(tx.clone());
+        let encoded = signed.encoded_2718();
+        assert_eq!(encoded.len(), signed.encode_2718_len());
+
+        let decoded = SignedMlDsa::decode_2718_exact(&encoded).expect("valid 0x70 decodes");
+        assert_eq!(decoded, signed);
+        assert_eq!(*decoded.tx_hash(), tx.tx_hash());
+        assert_eq!(decoded.recover_signer().unwrap(), tx.sender);
+
+        // Malformed 0x70 body reports RlpError, not UnexpectedType(0x70).
+        let truncated = &encoded[..encoded.len() - 10];
+        let err = SignedMlDsa::decode_2718_exact(truncated).unwrap_err();
+        assert!(matches!(err, Eip2718Error::RlpError(_)));
     }
 }

@@ -24,6 +24,7 @@ alloy-primitives.workspace = true
 alloy-consensus = { workspace = true, features = ["serde"] }
 alloy-rpc-types-eth = { workspace = true, optional = true }
 alloy-rlp.workspace = true
+alloy-serde = { workspace = true, optional = true }
 evm2.workspace = true
 
 # misc
@@ -62,6 +63,7 @@ std = [
     "alloy-eips/std",
     "alloy-rpc-types-eth?/std",
     "alloy-rlp/std",
+    "alloy-serde?/std",
     "derive_more/std",
     "reth-zstd-compressors?/std",
     "serde_json/std",
@@ -87,6 +89,7 @@ arbitrary = [
 ]
 serde = [
     "dep:serde",
+    "dep:alloy-serde",
     "alloy-consensus/serde",
     "alloy-eips/serde",
     "alloy-primitives/serde",
@@ -95,6 +98,7 @@ serde = [
     "alloy-rpc-types-eth?/serde",
 ]
 rpc = [
+    "serde",
     "dep:alloy-rpc-types-eth",
     "dep:alloy-network",
     "dep:reth-rpc-traits",

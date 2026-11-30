@@ -1,5 +1,20 @@
 pub use alloy_consensus::{EthereumReceipt, TxTy};
 
+use alloc::vec::Vec;
+use alloy_consensus::{
+    error::ValueError, Eip658Value, Receipt as AlloyReceipt, ReceiptEnvelope, ReceiptWithBloom,
+    TxReceipt,
+};
+#[cfg(feature = "serde")]
+use alloy_eips::eip2718::LEGACY_TX_TYPE_ID;
+use alloy_eips::{
+    eip2718::{Decodable2718, Eip2718Error, Eip2718Result, Encodable2718, IsTyped2718},
+    Typed2718,
+};
+use alloy_primitives::{bytes::BufMut, Bloom, Log};
+use alloy_rlp::{Decodable, Encodable};
+use core::fmt;
+
 use crate::DiesisTxType;
 
 /// Raw ethereum receipt.
@@ -8,6 +23,252 @@ pub type Receipt<T = DiesisTxType> = EthereumReceipt<T>;
 #[cfg(feature = "rpc")]
 /// Receipt representation for RPC.
 pub type RpcReceipt<T = DiesisTxType> = EthereumReceipt<T, alloy_rpc_types_eth::Log>;
+
+/// Diesis-aware RPC transaction receipt supporting both standard Ethereum (`0x0..=0x4`) and
+/// ML-DSA (`0x70`) receipt envelopes.
+#[cfg(feature = "rpc")]
+pub type DiesisRpcReceipt =
+    alloy_rpc_types_eth::TransactionReceipt<DiesisReceiptEnvelope<alloy_rpc_types_eth::Log>>;
+
+/// Receipt envelope supporting Ethereum transaction types (`0x0..=0x4`) and Diesis ML-DSA
+/// (`0x70`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(tag = "type"))]
+pub enum DiesisReceiptEnvelope<T = Log> {
+    /// Receipt envelope with no type flag (legacy `0x0`).
+    #[cfg_attr(feature = "serde", serde(rename = "0x0", alias = "0x00"))]
+    Legacy(ReceiptWithBloom<AlloyReceipt<T>>),
+    /// EIP-2930 receipt envelope (`0x1`).
+    #[cfg_attr(feature = "serde", serde(rename = "0x1", alias = "0x01"))]
+    Eip2930(ReceiptWithBloom<AlloyReceipt<T>>),
+    /// EIP-1559 receipt envelope (`0x2`).
+    #[cfg_attr(feature = "serde", serde(rename = "0x2", alias = "0x02"))]
+    Eip1559(ReceiptWithBloom<AlloyReceipt<T>>),
+    /// EIP-4844 receipt envelope (`0x3`).
+    #[cfg_attr(feature = "serde", serde(rename = "0x3", alias = "0x03"))]
+    Eip4844(ReceiptWithBloom<AlloyReceipt<T>>),
+    /// EIP-7702 receipt envelope (`0x4`).
+    #[cfg_attr(feature = "serde", serde(rename = "0x4", alias = "0x04"))]
+    Eip7702(ReceiptWithBloom<AlloyReceipt<T>>),
+    /// Diesis ML-DSA receipt envelope (`0x70`).
+    #[cfg_attr(feature = "serde", serde(rename = "0x70"))]
+    MlDsa(ReceiptWithBloom<AlloyReceipt<T>>),
+}
+
+#[cfg(feature = "serde")]
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for DiesisReceiptEnvelope<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct ReceiptEnvelopeHelper<T> {
+            #[serde(default, rename = "type", with = "alloy_serde::quantity::opt")]
+            ty: Option<u8>,
+            #[serde(flatten)]
+            receipt: ReceiptWithBloom<AlloyReceipt<T>>,
+        }
+
+        let helper = ReceiptEnvelopeHelper::<T>::deserialize(deserializer)?;
+        let ty = DiesisTxType::try_from(helper.ty.unwrap_or(LEGACY_TX_TYPE_ID))
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self::from_typed(ty, helper.receipt))
+    }
+}
+
+impl<T> DiesisReceiptEnvelope<T> {
+    /// Creates the envelope for a given [`DiesisTxType`] and receipt.
+    pub fn from_typed<R>(tx_type: DiesisTxType, receipt: R) -> Self
+    where
+        R: Into<ReceiptWithBloom<AlloyReceipt<T>>>,
+    {
+        match tx_type {
+            DiesisTxType::Legacy => Self::Legacy(receipt.into()),
+            DiesisTxType::Eip2930 => Self::Eip2930(receipt.into()),
+            DiesisTxType::Eip1559 => Self::Eip1559(receipt.into()),
+            DiesisTxType::Eip4844 => Self::Eip4844(receipt.into()),
+            DiesisTxType::Eip7702 => Self::Eip7702(receipt.into()),
+            DiesisTxType::MlDsa => Self::MlDsa(receipt.into()),
+        }
+    }
+
+    /// Converts the receipt's log type by applying a function to each log.
+    pub fn map_logs<U>(self, f: impl FnMut(T) -> U) -> DiesisReceiptEnvelope<U> {
+        match self {
+            Self::Legacy(r) => DiesisReceiptEnvelope::Legacy(r.map_logs(f)),
+            Self::Eip2930(r) => DiesisReceiptEnvelope::Eip2930(r.map_logs(f)),
+            Self::Eip1559(r) => DiesisReceiptEnvelope::Eip1559(r.map_logs(f)),
+            Self::Eip4844(r) => DiesisReceiptEnvelope::Eip4844(r.map_logs(f)),
+            Self::Eip7702(r) => DiesisReceiptEnvelope::Eip7702(r.map_logs(f)),
+            Self::MlDsa(r) => DiesisReceiptEnvelope::MlDsa(r.map_logs(f)),
+        }
+    }
+
+    /// Returns the [`DiesisTxType`] of this receipt envelope.
+    pub const fn tx_type(&self) -> DiesisTxType {
+        match self {
+            Self::Legacy(_) => DiesisTxType::Legacy,
+            Self::Eip2930(_) => DiesisTxType::Eip2930,
+            Self::Eip1559(_) => DiesisTxType::Eip1559,
+            Self::Eip4844(_) => DiesisTxType::Eip4844,
+            Self::Eip7702(_) => DiesisTxType::Eip7702,
+            Self::MlDsa(_) => DiesisTxType::MlDsa,
+        }
+    }
+
+    /// Returns a reference to the inner [`ReceiptWithBloom`].
+    pub const fn as_receipt_with_bloom(&self) -> &ReceiptWithBloom<AlloyReceipt<T>> {
+        match self {
+            Self::Legacy(r) |
+            Self::Eip2930(r) |
+            Self::Eip1559(r) |
+            Self::Eip4844(r) |
+            Self::Eip7702(r) |
+            Self::MlDsa(r) => r,
+        }
+    }
+
+    /// Consumes `self` and returns the underlying [`AlloyReceipt`].
+    pub fn into_receipt(self) -> AlloyReceipt<T> {
+        match self {
+            Self::Legacy(r) |
+            Self::Eip2930(r) |
+            Self::Eip1559(r) |
+            Self::Eip4844(r) |
+            Self::Eip7702(r) |
+            Self::MlDsa(r) => r.receipt,
+        }
+    }
+
+    /// Returns true if the transaction succeeded.
+    pub const fn is_success(&self) -> bool {
+        self.status()
+    }
+
+    /// Returns the coerced status of the receipt.
+    pub const fn status(&self) -> bool {
+        self.as_receipt_with_bloom().receipt.status.coerce_status()
+    }
+
+    /// Returns the cumulative gas used at this receipt.
+    pub const fn cumulative_gas_used(&self) -> u64 {
+        self.as_receipt_with_bloom().receipt.cumulative_gas_used
+    }
+
+    /// Returns the receipt logs.
+    pub fn logs(&self) -> &[T] {
+        &self.as_receipt_with_bloom().receipt.logs
+    }
+
+    /// Returns the receipt logs bloom filter.
+    pub const fn logs_bloom(&self) -> &Bloom {
+        &self.as_receipt_with_bloom().logs_bloom
+    }
+}
+
+impl<T> From<ReceiptEnvelope<T>> for DiesisReceiptEnvelope<T> {
+    fn from(value: ReceiptEnvelope<T>) -> Self {
+        match value {
+            ReceiptEnvelope::Legacy(r) => Self::Legacy(r),
+            ReceiptEnvelope::Eip2930(r) => Self::Eip2930(r),
+            ReceiptEnvelope::Eip1559(r) => Self::Eip1559(r),
+            ReceiptEnvelope::Eip4844(r) => Self::Eip4844(r),
+            ReceiptEnvelope::Eip7702(r) => Self::Eip7702(r),
+        }
+    }
+}
+
+impl<T> TryFrom<DiesisReceiptEnvelope<T>> for ReceiptEnvelope<T> {
+    type Error = ValueError<DiesisReceiptEnvelope<T>>;
+
+    fn try_from(value: DiesisReceiptEnvelope<T>) -> Result<Self, Self::Error> {
+        match value {
+            DiesisReceiptEnvelope::Legacy(r) => Ok(Self::Legacy(r)),
+            DiesisReceiptEnvelope::Eip2930(r) => Ok(Self::Eip2930(r)),
+            DiesisReceiptEnvelope::Eip1559(r) => Ok(Self::Eip1559(r)),
+            DiesisReceiptEnvelope::Eip4844(r) => Ok(Self::Eip4844(r)),
+            DiesisReceiptEnvelope::Eip7702(r) => Ok(Self::Eip7702(r)),
+            DiesisReceiptEnvelope::MlDsa(r) => Err(ValueError::new_static(
+                DiesisReceiptEnvelope::MlDsa(r),
+                "ML-DSA receipts are not representable as Ethereum receipt envelopes",
+            )),
+        }
+    }
+}
+
+impl<T> TxReceipt for DiesisReceiptEnvelope<T>
+where
+    T: Clone + fmt::Debug + PartialEq + Eq + Send + Sync,
+{
+    type Log = T;
+
+    fn status_or_post_state(&self) -> Eip658Value {
+        self.as_receipt_with_bloom().receipt.status
+    }
+
+    fn status(&self) -> bool {
+        Self::status(self)
+    }
+
+    fn bloom(&self) -> Bloom {
+        *self.logs_bloom()
+    }
+
+    fn cumulative_gas_used(&self) -> u64 {
+        Self::cumulative_gas_used(self)
+    }
+
+    fn logs(&self) -> &[T] {
+        Self::logs(self)
+    }
+
+    fn into_logs(self) -> Vec<Self::Log> {
+        self.into_receipt().logs
+    }
+}
+
+impl<T> Typed2718 for DiesisReceiptEnvelope<T> {
+    fn ty(&self) -> u8 {
+        self.tx_type().ty()
+    }
+}
+
+impl<T> IsTyped2718 for DiesisReceiptEnvelope<T> {
+    fn is_type(type_id: u8) -> bool {
+        DiesisTxType::try_from(type_id).is_ok()
+    }
+}
+
+impl<T: Encodable + Send + Sync> Encodable2718 for DiesisReceiptEnvelope<T> {
+    fn type_flag(&self) -> Option<u8> {
+        (!self.tx_type().is_legacy()).then(|| self.ty())
+    }
+
+    fn encode_2718_len(&self) -> usize {
+        self.as_receipt_with_bloom().length() + usize::from(!self.tx_type().is_legacy())
+    }
+
+    fn encode_2718(&self, out: &mut dyn BufMut) {
+        if let Some(ty) = self.type_flag() {
+            out.put_u8(ty);
+        }
+        self.as_receipt_with_bloom().encode(out);
+    }
+}
+
+impl<T: Decodable> Decodable2718 for DiesisReceiptEnvelope<T> {
+    fn typed_decode(ty: u8, buf: &mut &[u8]) -> Eip2718Result<Self> {
+        let tx_type = DiesisTxType::try_from(ty)?;
+        if tx_type.is_legacy() {
+            return Err(Eip2718Error::UnexpectedType(ty));
+        }
+        let receipt = ReceiptWithBloom::<AlloyReceipt<T>>::decode(buf)?;
+        Ok(Self::from_typed(tx_type, receipt))
+    }
+
+    fn fallback_decode(buf: &mut &[u8]) -> Eip2718Result<Self> {
+        let receipt = ReceiptWithBloom::<AlloyReceipt<T>>::decode(buf)?;
+        Ok(Self::Legacy(receipt))
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -272,5 +533,41 @@ mod tests {
         let json_envelope = serde_json::to_value(&envelope).unwrap();
         let json_receipt = serde_json::to_value(receipt.into_with_bloom()).unwrap();
         assert_eq!(json_envelope, json_receipt);
+    }
+
+    #[test]
+    fn diesis_receipt_envelope_2718_roundtrip_ml_dsa() {
+        let receipt = AlloyReceipt {
+            status: Eip658Value::Eip658(true),
+            cumulative_gas_used: 120_000,
+            logs: Vec::<Log>::new(),
+        };
+        let env =
+            DiesisReceiptEnvelope::MlDsa(ReceiptWithBloom { receipt, logs_bloom: Bloom::ZERO });
+        assert_eq!(env.ty(), crate::ML_DSA_TX_TYPE_ID);
+        assert_eq!(env.tx_type(), DiesisTxType::MlDsa);
+
+        let encoded = env.encoded_2718();
+        assert_eq!(encoded[0], crate::ML_DSA_TX_TYPE_ID);
+        assert_eq!(encoded.len(), env.encode_2718_len());
+        let decoded = DiesisReceiptEnvelope::decode_2718_exact(&encoded).unwrap();
+        assert_eq!(decoded, env);
+    }
+
+    #[test]
+    #[cfg(feature = "serde")]
+    fn diesis_receipt_envelope_serde_roundtrip_ml_dsa() {
+        let receipt = AlloyReceipt {
+            status: Eip658Value::Eip658(true),
+            cumulative_gas_used: 250_000,
+            logs: Vec::<Log>::new(),
+        };
+        let env =
+            DiesisReceiptEnvelope::MlDsa(ReceiptWithBloom { receipt, logs_bloom: Bloom::ZERO });
+        let value = serde_json::to_value(&env).unwrap();
+        assert_eq!(value["type"], "0x70");
+        assert_eq!(value["status"], "0x1");
+        let roundtrip: DiesisReceiptEnvelope<Log> = serde_json::from_value(value).unwrap();
+        assert_eq!(roundtrip, env);
     }
 }

@@ -1581,13 +1581,16 @@ pub fn ensure_intrinsic_gas<T: EthPoolTransaction>(
         authorization_list_len,
     );
 
+    let extra_intrinsic_gas = transaction.extra_intrinsic_gas()?;
+    let intrinsic_gas = gas.intrinsic_gas.saturating_add(extra_intrinsic_gas);
+
     let gas_limit = transaction.gas_limit();
     // EIP-8037: `tx.gas` may exceed the cap, but intrinsic regular gas and the calldata floor may
     // not, otherwise the transaction can never be included.
     let regular_gas_cap = gas_rules.regular_gas_cap();
-    if gas_limit < gas.intrinsic_gas || gas_limit < gas.floor_gas {
+    if gas_limit < intrinsic_gas || gas_limit < gas.floor_gas {
         Err(InvalidPoolTransactionError::IntrinsicGasTooLow)
-    } else if regular_gas_cap > 0 && gas.intrinsic_gas.max(gas.floor_gas) > regular_gas_cap {
+    } else if regular_gas_cap > 0 && intrinsic_gas.max(gas.floor_gas) > regular_gas_cap {
         // `GasTooHigh` is not a bad transaction, so peers that still relay these, such as nodes
         // without this check, are not penalized.
         Err(InvalidTransactionError::GasTooHigh.into())
@@ -2504,5 +2507,140 @@ mod tests {
             validator.validate_stateless(TransactionOrigin::External, &transaction(gas_limit + 1)),
             Err(InvalidPoolTransactionError::ExceedsGasLimit(60_000_001, 60_000_000))
         ));
+    }
+
+    fn sample_ml_dsa_tx(
+        level: u8,
+        inline: bool,
+        gas_limit: u64,
+    ) -> reth_ethereum_primitives::TxMlDsa {
+        use alloy_primitives::{keccak256, TxKind};
+        use reth_ethereum_primitives::tx_ml_dsa::{
+            expected_pubkey_len, expected_signature_len, TxMlDsa,
+        };
+
+        let pk_len = expected_pubkey_len(level).expect("supported level");
+        let sig_len = expected_signature_len(level).expect("supported level");
+        let full_pubkey = vec![0xaa; pk_len];
+        let sender = Address::from_slice(&keccak256(&full_pubkey)[12..]);
+        TxMlDsa {
+            chain_id: 1,
+            nonce: 0,
+            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: 10,
+            gas_limit,
+            to: TxKind::Call(Address::with_last_byte(0x42)),
+            value: U256::from(1u64),
+            input: Bytes::new(),
+            access_list: AccessList::default(),
+            sender,
+            ml_dsa_level: level,
+            pubkey: if inline { Bytes::from(full_pubkey) } else { Bytes::new() },
+            ml_dsa_signature: Bytes::from(vec![0xbb; sig_len]),
+        }
+    }
+
+    #[test]
+    fn ml_dsa_raw_decode_and_pool_roundtrip() {
+        use crate::error::RawPoolTransactionError;
+        use alloy_consensus::transaction::TxHashRef;
+        use alloy_eips::{eip2718::Eip2718Error, Typed2718};
+        use reth_ethereum_primitives::{
+            Transaction as ConsensusTx, TransactionSigned, ML_DSA_TX_TYPE_ID,
+        };
+
+        for inline in [true, false] {
+            let ml_dsa = sample_ml_dsa_tx(44, inline, 2_000_000);
+            let sender = ml_dsa.sender;
+            let signed = TransactionSigned::new_unhashed(
+                ConsensusTx::MlDsa(ml_dsa),
+                Signature::new(U256::ZERO, U256::ZERO, false),
+            );
+            let expected_hash = *signed.tx_hash();
+            let raw = signed.encoded_2718();
+
+            // `eth_sendRawTransaction` decode + recovery path.
+            let decoded_pooled = EthPooledTransaction::decode_raw_transaction(&raw)
+                .expect("valid 0x70 raw bytes must decode");
+            assert_eq!(decoded_pooled.ty(), ML_DSA_TX_TYPE_ID);
+            assert_eq!(*decoded_pooled.tx_hash(), expected_hash);
+
+            let recovered_pool_tx = EthPooledTransaction::recover_raw_transaction(&raw)
+                .expect("valid 0x70 raw bytes must recover into EthPooledTransaction");
+            assert_eq!(*recovered_pool_tx.hash(), expected_hash);
+            assert_eq!(recovered_pool_tx.sender(), sender);
+
+            // Reorg / pool backup restore (`try_from_consensus`) and devp2p gossip
+            // (`clone_into_pooled`) must preserve 0x70 cleanly.
+            let consensus = recovered_pool_tx.clone_into_consensus();
+            let restored = EthPooledTransaction::try_from_consensus(consensus)
+                .expect("0x70 consensus tx must round-trip through try_from_consensus");
+            assert_eq!(restored, recovered_pool_tx);
+
+            let gossip_pooled = restored
+                .clone_into_pooled()
+                .expect("0x70 pool tx must convert via clone_into_pooled for gossip/backup");
+            assert_eq!(gossip_pooled.signer(), sender);
+            assert_eq!(*gossip_pooled.tx_hash(), expected_hash);
+            assert_eq!(gossip_pooled.inner().encoded_2718(), raw);
+
+            // Malformed 0x70 payload must be rejected as decode failure (and report RlpError,
+            // never UnexpectedType(0x70), at the 2718 layer).
+            let truncated = &raw[..raw.len() - 5];
+            assert!(matches!(
+                EthPooledTransaction::decode_raw_transaction(truncated),
+                Err(RawPoolTransactionError::FailedToDecodeSignedTransaction)
+            ));
+            assert!(matches!(
+                PooledTransactionVariant::decode_2718_exact(truncated),
+                Err(Eip2718Error::RlpError(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn ensure_intrinsic_gas_enforces_ml_dsa_surcharge() {
+        use reth_ethereum_primitives::{Transaction as ConsensusTx, TransactionSigned};
+
+        // Post-Prague/Cancun gas rules with standard 21,000 base intrinsic gas.
+        let rules = validation_gas_rules(1_710_338_135);
+
+        for level in [44u8, 65, 87] {
+            for inline in [true, false] {
+                let sample = sample_ml_dsa_tx(level, inline, 0);
+                let surcharge = sample.intrinsic_gas_surcharge().expect("supported level");
+                let required = 21_000 + surcharge;
+
+                let underpriced_signed = TransactionSigned::new_unhashed(
+                    ConsensusTx::MlDsa(sample_ml_dsa_tx(level, inline, required - 1)),
+                    Signature::new(U256::ZERO, U256::ZERO, false),
+                );
+                let underpriced = EthPooledTransaction::try_from_consensus(
+                    underpriced_signed.try_into_recovered().unwrap(),
+                )
+                .unwrap();
+                assert!(
+                    matches!(
+                        ensure_intrinsic_gas(&underpriced, &rules),
+                        Err(InvalidPoolTransactionError::IntrinsicGasTooLow)
+                    ),
+                    "level {level} inline={inline} with gas_limit={} must fail (required {required})",
+                    required - 1
+                );
+
+                let exact_signed = TransactionSigned::new_unhashed(
+                    ConsensusTx::MlDsa(sample_ml_dsa_tx(level, inline, required)),
+                    Signature::new(U256::ZERO, U256::ZERO, false),
+                );
+                let exact = EthPooledTransaction::try_from_consensus(
+                    exact_signed.try_into_recovered().unwrap(),
+                )
+                .unwrap();
+                assert!(
+                    ensure_intrinsic_gas(&exact, &rules).is_ok(),
+                    "level {level} inline={inline} with exact gas_limit={required} must succeed"
+                );
+            }
+        }
     }
 }

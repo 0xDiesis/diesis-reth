@@ -19,10 +19,12 @@ mod receipt;
 pub use receipt::*;
 
 pub mod tx_ml_dsa;
-pub use tx_ml_dsa::{TxMlDsa, ML_DSA_TX_TYPE_ID};
+pub use tx_ml_dsa::{SignedMlDsa, TxMlDsa, ML_DSA_TX_TYPE_ID};
 
 mod transaction;
-pub use transaction::{PooledTransactionVariant, Transaction, TransactionSigned};
+#[cfg(feature = "rpc")]
+pub use transaction::DiesisRpcTransaction;
+pub use transaction::{DiesisTxEnvelope, PooledTransactionVariant, Transaction, TransactionSigned};
 
 mod tx_type;
 pub use tx_type::DiesisTxType;

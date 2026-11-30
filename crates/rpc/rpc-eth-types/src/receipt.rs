@@ -4,11 +4,17 @@ use crate::EthApiError;
 use alloy_consensus::{ReceiptEnvelope, Transaction, TxReceipt};
 use alloy_eips::eip7840::BlobParams;
 use alloy_primitives::{Address, TxKind};
-use alloy_rpc_types_eth::{Log, TransactionReceipt};
+use alloy_rpc_types_eth::{Header as RpcHeader, Log, TransactionReceipt, TransactionRequest};
 use reth_chainspec::EthChainSpec;
+pub use reth_ethereum_primitives::{
+    DiesisReceiptEnvelope, DiesisRpcReceipt, DiesisRpcTransaction, DiesisTxEnvelope,
+};
 use reth_ethereum_primitives::{DiesisTxType, Receipt};
 use reth_primitives_traits::{NodePrimitives, SealedHeaderFor, TransactionMeta};
-use reth_rpc_convert::transaction::{ConvertReceiptInput, ReceiptConverter};
+use reth_rpc_convert::{
+    transaction::{ConvertReceiptInput, ReceiptConverter},
+    RpcTypes,
+};
 use std::sync::Arc;
 
 /// Builds an [`TransactionReceipt`] obtaining the inner receipt envelope from the given closure.
@@ -78,10 +84,40 @@ where
     }
 }
 
+/// Receipt converter for Diesis RPC that handles both standard Ethereum (`0x0..=0x4`) and
+/// ML-DSA (`0x70`) receipts without rejecting mixed blocks.
+pub type DiesisReceiptConverter<ChainSpec> = EthReceiptConverter<
+    ChainSpec,
+    fn(Receipt, usize, TransactionMeta) -> Result<DiesisReceiptEnvelope<Log>, EthApiError>,
+>;
+
+/// Diesis-aware RPC network type for [`reth_rpc_convert::RpcConverter`].
+///
+/// Mirrors [`alloy_network::Ethereum`] while using [`DiesisRpcTransaction`] and
+/// [`DiesisRpcReceipt`] so blocks containing `0x70` ML-DSA transactions serve cleanly over
+/// `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getBlockReceipts`,
+/// `eth_getTransactionByHash`, and `eth_getTransactionReceipt`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiesisRpcNetwork;
+
+impl RpcTypes for DiesisRpcNetwork {
+    type Header = RpcHeader;
+    type Receipt = DiesisRpcReceipt;
+    type Log = Log;
+    type TransactionResponse = DiesisRpcTransaction;
+    type TransactionRequest = TransactionRequest;
+}
+
 impl<ChainSpec> EthReceiptConverter<ChainSpec> {
     /// Creates a new converter with the given chain spec.
     pub const fn new(chain_spec: Arc<ChainSpec>) -> Self {
         Self { chain_spec, build_rpc_receipt: build_ethereum_receipt_envelope }
+    }
+
+    /// Creates a Diesis-aware receipt converter that supports Ethereum (`0x0..=0x4`) and
+    /// ML-DSA (`0x70`) receipts.
+    pub const fn new_diesis(chain_spec: Arc<ChainSpec>) -> DiesisReceiptConverter<ChainSpec> {
+        EthReceiptConverter { chain_spec, build_rpc_receipt: build_diesis_receipt_envelope }
     }
 
     /// Sets new builder for the converter.
@@ -93,11 +129,11 @@ impl<ChainSpec> EthReceiptConverter<ChainSpec> {
     }
 }
 
-fn build_ethereum_receipt_envelope(
+fn map_receipt_with_rpc_logs(
     receipt: Receipt,
     next_log_index: usize,
     meta: TransactionMeta,
-) -> Result<ReceiptEnvelope<Log>, EthApiError> {
+) -> (DiesisTxType, alloy_consensus::ReceiptWithBloom<alloy_consensus::Receipt<Log>>) {
     let mut log_index = next_log_index;
     let tx_type = receipt.tx_type;
     let receipt = receipt
@@ -117,6 +153,25 @@ fn build_ethereum_receipt_envelope(
         })
         .into_with_bloom()
         .map_receipt(Into::into);
+    (tx_type, receipt)
+}
+
+/// Builds a [`DiesisReceiptEnvelope`] for any Diesis receipt, including ML-DSA (`0x70`).
+pub fn build_diesis_receipt_envelope(
+    receipt: Receipt,
+    next_log_index: usize,
+    meta: TransactionMeta,
+) -> Result<DiesisReceiptEnvelope<Log>, EthApiError> {
+    let (tx_type, receipt) = map_receipt_with_rpc_logs(receipt, next_log_index, meta);
+    Ok(DiesisReceiptEnvelope::from_typed(tx_type, receipt))
+}
+
+fn build_ethereum_receipt_envelope(
+    receipt: Receipt,
+    next_log_index: usize,
+    meta: TransactionMeta,
+) -> Result<ReceiptEnvelope<Log>, EthApiError> {
+    let (tx_type, receipt) = map_receipt_with_rpc_logs(receipt, next_log_index, meta);
 
     match tx_type {
         DiesisTxType::Legacy => Ok(ReceiptEnvelope::Legacy(receipt)),
@@ -193,5 +248,125 @@ mod tests {
         let error = build_ethereum_receipt_envelope(receipt, 0, meta)
             .expect_err("ML-DSA must not be mislabeled as an Ethereum receipt envelope");
         assert!(matches!(error, EthApiError::Unsupported(_)));
+    }
+
+    #[test]
+    fn diesis_receipt_converter_handles_mixed_ecdsa_and_ml_dsa_block() {
+        use alloy_consensus::TxEip1559;
+        use alloy_eips::{eip2930::AccessList, Typed2718};
+        use alloy_primitives::{keccak256, Bytes, Signature, U256};
+        use reth_chainspec::MAINNET;
+        use reth_ethereum_primitives::{
+            tx_ml_dsa::{ML_DSA_44_PUBKEY_LEN, ML_DSA_44_SIGNATURE_LEN},
+            EthPrimitives, Transaction as ConsensusTx, TransactionSigned, TxMlDsa,
+            ML_DSA_TX_TYPE_ID,
+        };
+        use reth_primitives_traits::Recovered;
+
+        fn assert_rpc_types<T: RpcTypes>() {}
+        assert_rpc_types::<DiesisRpcNetwork>();
+
+        let ecdsa_sender = Address::with_last_byte(0x10);
+        let ecdsa_tx = TransactionSigned::new_unhashed(
+            ConsensusTx::Eip1559(TxEip1559 {
+                chain_id: 1,
+                nonce: 0,
+                gas_limit: 21_000,
+                max_fee_per_gas: 20,
+                max_priority_fee_per_gas: 2,
+                to: TxKind::Call(Address::with_last_byte(0x20)),
+                value: U256::from(1u64),
+                access_list: AccessList::default(),
+                input: Bytes::new(),
+            }),
+            Signature::test_signature(),
+        );
+
+        let pubkey = Bytes::from(vec![0xaa; ML_DSA_44_PUBKEY_LEN]);
+        let ml_dsa_sender = Address::from_slice(&keccak256(&pubkey)[12..]);
+        let ml_dsa_tx = TransactionSigned::new_unhashed(
+            ConsensusTx::MlDsa(TxMlDsa {
+                chain_id: 1,
+                nonce: 0,
+                max_priority_fee_per_gas: 3,
+                max_fee_per_gas: 30,
+                gas_limit: 1_000_000,
+                to: TxKind::Call(Address::with_last_byte(0x30)),
+                value: U256::from(5u64),
+                input: Bytes::new(),
+                access_list: AccessList::default(),
+                sender: ml_dsa_sender,
+                ml_dsa_level: 44,
+                pubkey,
+                ml_dsa_signature: Bytes::from(vec![0xbb; ML_DSA_44_SIGNATURE_LEN]),
+            }),
+            Signature::new(U256::ZERO, U256::ZERO, false),
+        );
+
+        let block_hash = B256::repeat_byte(0x22);
+        let inputs = vec![
+            ConvertReceiptInput::<EthPrimitives> {
+                receipt: Receipt {
+                    tx_type: DiesisTxType::Eip1559,
+                    cumulative_gas_used: 21_000,
+                    logs: Vec::new(),
+                    success: true,
+                },
+                tx: Recovered::new_unchecked(&ecdsa_tx, ecdsa_sender),
+                gas_used: 21_000,
+                next_log_index: 0,
+                meta: TransactionMeta {
+                    tx_hash: *ecdsa_tx.hash(),
+                    index: 0,
+                    block_hash,
+                    block_number: 7,
+                    base_fee: Some(10),
+                    excess_blob_gas: None,
+                    timestamp: 1_700_000_000,
+                },
+            },
+            ConvertReceiptInput::<EthPrimitives> {
+                receipt: Receipt {
+                    tx_type: DiesisTxType::MlDsa,
+                    cumulative_gas_used: 964_712,
+                    logs: Vec::new(),
+                    success: true,
+                },
+                tx: Recovered::new_unchecked(&ml_dsa_tx, ml_dsa_sender),
+                gas_used: 943_712,
+                next_log_index: 0,
+                meta: TransactionMeta {
+                    tx_hash: *ml_dsa_tx.hash(),
+                    index: 1,
+                    block_hash,
+                    block_number: 7,
+                    base_fee: Some(10),
+                    excess_blob_gas: None,
+                    timestamp: 1_700_000_000,
+                },
+            },
+        ];
+
+        let converter = EthReceiptConverter::new_diesis(MAINNET.clone());
+        let rpc_receipts = converter
+            .convert_receipts(inputs)
+            .expect("mixed ECDSA + 0x70 block receipts must convert cleanly");
+        assert_eq!(rpc_receipts.len(), 2);
+
+        assert_eq!(rpc_receipts[0].inner.ty(), 2);
+        assert_eq!(rpc_receipts[0].from, ecdsa_sender);
+        let json_0 = serde_json::to_value(&rpc_receipts[0]).unwrap();
+        assert_eq!(json_0["type"], "0x2");
+        let roundtrip_0: DiesisRpcReceipt = serde_json::from_value(json_0).unwrap();
+        assert_eq!(roundtrip_0, rpc_receipts[0]);
+
+        assert_eq!(rpc_receipts[1].inner.ty(), ML_DSA_TX_TYPE_ID);
+        assert_eq!(rpc_receipts[1].from, ml_dsa_sender);
+        assert_eq!(rpc_receipts[1].gas_used, 943_712);
+        let json_1 = serde_json::to_value(&rpc_receipts[1]).unwrap();
+        assert_eq!(json_1["type"], "0x70");
+        assert_eq!(json_1["status"], "0x1");
+        let roundtrip_1: DiesisRpcReceipt = serde_json::from_value(json_1).unwrap();
+        assert_eq!(roundtrip_1, rpc_receipts[1]);
     }
 }
