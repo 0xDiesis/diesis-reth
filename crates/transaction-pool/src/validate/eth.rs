@@ -1583,14 +1583,16 @@ pub fn ensure_intrinsic_gas<T: EthPoolTransaction>(
 
     let extra_intrinsic_gas = transaction.extra_intrinsic_gas()?;
     let intrinsic_gas = gas.intrinsic_gas.saturating_add(extra_intrinsic_gas);
+    let floor_gas =
+        if gas.floor_gas > 0 { gas.floor_gas.saturating_add(extra_intrinsic_gas) } else { 0 };
 
     let gas_limit = transaction.gas_limit();
     // EIP-8037: `tx.gas` may exceed the cap, but intrinsic regular gas and the calldata floor may
     // not, otherwise the transaction can never be included.
     let regular_gas_cap = gas_rules.regular_gas_cap();
-    if gas_limit < intrinsic_gas || gas_limit < gas.floor_gas {
+    if gas_limit < intrinsic_gas || gas_limit < floor_gas {
         Err(InvalidPoolTransactionError::IntrinsicGasTooLow)
-    } else if regular_gas_cap > 0 && intrinsic_gas.max(gas.floor_gas) > regular_gas_cap {
+    } else if regular_gas_cap > 0 && intrinsic_gas.max(floor_gas) > regular_gas_cap {
         // `GasTooHigh` is not a bad transaction, so peers that still relay these, such as nodes
         // without this check, are not penalized.
         Err(InvalidTransactionError::GasTooHigh.into())
@@ -2642,5 +2644,124 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ensure_intrinsic_gas_adds_ml_dsa_surcharge_to_eip7623_floor_gas() {
+        use reth_ethereum_primitives::{Transaction as ConsensusTx, TransactionSigned};
+
+        let prague_rules =
+            EvmTransactionValidationGasRules { version: evm2::Version::new(evm2::SpecId::PRAGUE) };
+        let calldata = Bytes::from(vec![0xff; 64]);
+
+        let build_pool_tx = |level: u8, inline: bool, gas_limit: u64, input: Bytes| {
+            let mut ml_dsa = sample_ml_dsa_tx(level, inline, gas_limit);
+            ml_dsa.input = input;
+            let signed = TransactionSigned::new_unhashed(
+                ConsensusTx::MlDsa(ml_dsa),
+                Signature::new(U256::ZERO, U256::ZERO, false),
+            );
+            EthPooledTransaction::try_from_consensus(signed.try_into_recovered().unwrap()).unwrap()
+        };
+
+        for level in [44u8, 65, 87] {
+            for inline in [true, false] {
+                let mut probe = sample_ml_dsa_tx(level, inline, 0);
+                probe.input = calldata.clone();
+                let surcharge = probe.intrinsic_gas_surcharge().expect("supported level");
+                let base_gas = prague_rules.calculate(
+                    probe.sender,
+                    probe.to,
+                    probe.value,
+                    &probe.input,
+                    0,
+                    0,
+                    0,
+                );
+                assert!(
+                    base_gas.floor_gas > base_gas.intrinsic_gas,
+                    "calldata must make EIP-7623 floor_gas exceed intrinsic_gas"
+                );
+
+                let intrinsic_total = base_gas.intrinsic_gas + surcharge;
+                let floor_total = base_gas.floor_gas + surcharge;
+                assert!(
+                    intrinsic_total >= base_gas.floor_gas && intrinsic_total < floor_total,
+                    "divergence window [max(intrinsic + surcharge, floor), floor + surcharge) must be non-empty"
+                );
+
+                // Any gas limit in [intrinsic + surcharge, floor + surcharge) must be rejected so
+                // pool validation matches EVM EIP-7623 floor gas enforcement.
+                for below_floor in [intrinsic_total, floor_total - 1] {
+                    let tx = build_pool_tx(level, inline, below_floor, calldata.clone());
+                    assert!(
+                        matches!(
+                            ensure_intrinsic_gas(&tx, &prague_rules),
+                            Err(InvalidPoolTransactionError::IntrinsicGasTooLow)
+                        ),
+                        "level {level} inline={inline} with gas_limit={below_floor} must fail below floor_total={floor_total}"
+                    );
+                }
+
+                let at_floor = build_pool_tx(level, inline, floor_total, calldata.clone());
+                assert!(
+                    ensure_intrinsic_gas(&at_floor, &prague_rules).is_ok(),
+                    "level {level} inline={inline} with exact gas_limit={floor_total} must succeed"
+                );
+            }
+        }
+
+        // EIP-8037: the adjusted floor_gas (including ML-DSA surcharge) must also be checked
+        // against `regular_gas_cap`.
+        let amsterdam_rules = EvmTransactionValidationGasRules {
+            version: evm2::Version::new(evm2::SpecId::AMSTERDAM),
+        };
+        let cap = amsterdam_rules.regular_gas_cap();
+        assert!(cap > 0);
+
+        let sample = sample_ml_dsa_tx(44, true, 0);
+        let surcharge = sample.intrinsic_gas_surcharge().expect("supported level");
+        // Choose calldata length so unadjusted `base_gas.floor_gas <= cap` and
+        // `base_gas.intrinsic_gas + surcharge <= cap`, while `base_gas.floor_gas + surcharge >
+        // cap`.
+        let base_empty = amsterdam_rules.calculate(
+            sample.sender,
+            sample.to,
+            sample.value,
+            &Bytes::new(),
+            0,
+            0,
+            0,
+        );
+        let one_byte = amsterdam_rules.calculate(
+            sample.sender,
+            sample.to,
+            sample.value,
+            &Bytes::from(vec![0xff]),
+            0,
+            0,
+            0,
+        );
+        let floor_per_nonzero_byte = one_byte.floor_gas - base_empty.floor_gas;
+        let max_bytes_unadjusted = (cap - base_empty.floor_gas) / floor_per_nonzero_byte;
+        let large_calldata = Bytes::from(vec![0xff; max_bytes_unadjusted as usize]);
+        let large_base_gas = amsterdam_rules.calculate(
+            sample.sender,
+            sample.to,
+            sample.value,
+            &large_calldata,
+            0,
+            0,
+            0,
+        );
+        assert!(large_base_gas.floor_gas <= cap);
+        assert!(large_base_gas.intrinsic_gas + surcharge <= cap);
+        assert!(large_base_gas.floor_gas + surcharge > cap);
+
+        let capped_tx = build_pool_tx(44, true, 2 * cap, large_calldata);
+        assert!(matches!(
+            ensure_intrinsic_gas(&capped_tx, &amsterdam_rules),
+            Err(InvalidPoolTransactionError::Consensus(InvalidTransactionError::GasTooHigh))
+        ));
     }
 }
