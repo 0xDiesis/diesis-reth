@@ -1121,6 +1121,8 @@ impl RlpEcdsaEncodableTx for Transaction {
 
     fn network_encode_with_type(&self, signature: &Signature, _ty: u8, out: &mut dyn BufMut) {
         if let Self::MlDsa(tx) = self {
+            alloy_rlp::Header { list: false, payload_length: tx.eip2718_encoded_length() }
+                .encode(out);
             tx.eip2718_encode(out);
             return;
         }
@@ -1129,6 +1131,8 @@ impl RlpEcdsaEncodableTx for Transaction {
 
     fn network_encode(&self, signature: &Signature, out: &mut dyn BufMut) {
         if let Self::MlDsa(tx) = self {
+            alloy_rlp::Header { list: false, payload_length: tx.eip2718_encoded_length() }
+                .encode(out);
             tx.eip2718_encode(out);
             return;
         }
@@ -2174,6 +2178,38 @@ mod tests {
             );
             assert_eq!(recover_with_each_function(&signed), [None; 4]);
         }
+    }
+
+    #[test]
+    fn test_ml_dsa_rlp_ecdsa_encodable_network_encode_matches_signed() {
+        let ml_dsa = empty_ml_dsa_transaction();
+        let tx = Transaction::MlDsa(ml_dsa.clone());
+        let signed = TransactionSigned::new_unhashed(
+            tx.clone(),
+            Signature::new(Default::default(), Default::default(), false),
+        );
+        let dummy_sig = Signature::new(Default::default(), Default::default(), false);
+
+        let mut via_signed = Vec::new();
+        signed.encode(&mut via_signed);
+
+        let mut via_network_encode = Vec::new();
+        tx.network_encode(&dummy_sig, &mut via_network_encode);
+        assert_eq!(via_network_encode, via_signed);
+
+        let mut via_network_encode_with_type = Vec::new();
+        tx.network_encode_with_type(
+            &dummy_sig,
+            ML_DSA_TX_TYPE_ID,
+            &mut via_network_encode_with_type,
+        );
+        assert_eq!(via_network_encode_with_type, via_signed);
+
+        let mut slice = via_network_encode.as_slice();
+        let decoded = TransactionSigned::decode(&mut slice)
+            .expect("network_encode must decode as TransactionSigned");
+        assert!(slice.is_empty());
+        assert_eq!(decoded, signed);
     }
 
     proptest! {
