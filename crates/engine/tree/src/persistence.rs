@@ -166,7 +166,9 @@ where
         let _ = sender.send(result);
         if db_tip_advanced {
             let _ = self.sync_metrics_tx.send(MetricEvent::SyncHeight { height: new_db_tip });
-            if prune {
+            // A BAL flush can close the writer after the main commit. Keep serving
+            // control requests so callers receive the recorded fault.
+            if prune && !self.writer_is_closed() {
                 self.maybe_run_pruner(new_db_tip)?;
             }
         }
@@ -501,6 +503,13 @@ pub enum PersistenceAction<N: NodePrimitives = EthPrimitives> {
 #[derive(Debug)]
 pub struct CertifiedPruneRequest {
     number: u64,
+}
+
+#[cfg(test)]
+impl CertifiedPruneRequest {
+    pub(crate) const fn number_for_test(&self) -> u64 {
+        self.number
+    }
 }
 
 /// Opaque persistence control created only by this crate's engine-owned handle methods.
@@ -983,6 +992,50 @@ mod tests {
     }
 
     #[test]
+    fn test_release_fence_retains_bal_flush_fault_after_an_ordinary_save() {
+        #[derive(Debug)]
+        struct FailingFlushBalStore;
+
+        impl BalStore for FailingFlushBalStore {
+            fn insert(&self, _num_hash: NumHash, _bal: RawBal) -> ProviderResult<()> {
+                Ok(())
+            }
+
+            fn flush(&self, _blocks: &[NumHash]) -> ProviderResult<()> {
+                Err(ProviderError::other(std::io::Error::other("BAL flush failed")))
+            }
+
+            fn prune(&self, _tip: BlockNumber) -> ProviderResult<usize> {
+                unreachable!("pruning cannot run after the writer is faulted")
+            }
+
+            fn get_by_hashes(&self, hashes: &[BlockHash]) -> ProviderResult<Vec<Option<Bytes>>> {
+                Ok(vec![None; hashes.len()])
+            }
+        }
+
+        let provider = create_test_provider_factory()
+            .with_bal_store(BalStoreHandle::new(FailingFlushBalStore));
+        init_genesis(&provider).unwrap();
+        let (_finished_tx, finished_rx) = tokio::sync::watch::channel(FinishedExExHeight::NoExExs);
+        let pruner = Pruner::new_with_factory(provider.clone(), vec![], 0, 0, None, finished_rx);
+        let (metrics_tx, _metrics_rx) = unbounded_channel();
+        let handle =
+            PersistenceHandle::<EthPrimitives>::spawn_service(provider, pruner, metrics_tx);
+        let blocks = TestBlockBuilder::eth().get_executed_blocks(1..2).collect::<Vec<_>>();
+        let expected = blocks[0].recovered_block().num_hash();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        handle.save_blocks(full_save_input(blocks), tx).unwrap();
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let result =
+            handle.acquire_release_fence(1, expected).recv_timeout(Duration::from_secs(10));
+        assert!(
+            matches!(&result, Ok(Err(ReleaseFenceError::Storage(error))) if error.contains("BAL flush failed")),
+            "expected the recorded BAL error, got {result:?}"
+        );
+    }
+
+    #[test]
     fn test_pruner_prunes_bal_store() {
         reth_tracing::init_test_tracing();
 
@@ -991,13 +1044,17 @@ mod tests {
         let old_bal = Bytes::from_static(b"old");
         let retained_bal = Bytes::from_static(b"retained");
         let bal_store = BalStoreHandle::new(InMemoryBalStore::new(
-            BalConfig::with_in_memory_retention(PruneMode::Before(2)),
+            BalConfig::with_in_memory_retention(PruneMode::Distance(1)),
         ));
 
-        bal_store.insert(NumHash::new(1, old_hash), RawBal::new(old_bal)).unwrap();
+        bal_store.insert(NumHash::new(1, old_hash), RawBal::new(old_bal.clone())).unwrap();
         bal_store
             .insert(NumHash::new(2, retained_hash), RawBal::new(retained_bal.clone()))
             .unwrap();
+        assert_eq!(
+            bal_store.get_by_hashes(&[old_hash, retained_hash]).unwrap(),
+            vec![Some(old_bal), Some(retained_bal.clone())]
+        );
 
         let provider = create_test_provider_factory().with_bal_store(bal_store.clone());
         let (_finished_exex_height_tx, finished_exex_height_rx) =
@@ -1008,7 +1065,7 @@ mod tests {
         let (sync_metrics_tx, _sync_metrics_rx) = unbounded_channel();
         let mut service = PersistenceService::new(provider, db_service_rx, pruner, sync_metrics_tx);
 
-        service.maybe_run_pruner(2).unwrap();
+        service.maybe_run_pruner(3).unwrap();
 
         assert_eq!(
             bal_store.get_by_hashes(&[old_hash, retained_hash]).unwrap(),

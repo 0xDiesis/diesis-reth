@@ -237,15 +237,20 @@ async fn admitted_publication_forces_gap_one_persistence_while_session_is_held()
 
 #[tokio::test]
 async fn certified_publications_coalesce_until_a_boundary_flushes_the_range() {
-    check_certified_boundary_flush(2).await;
+    check_certified_boundary_flush(2, false).await;
 }
 
 #[tokio::test]
-async fn certified_boundary_flush_preserves_newer_deferred_children() {
-    check_certified_boundary_flush(1).await;
+async fn certified_boundary_flush_prunes_the_confirmed_prefix_and_preserves_newer_children() {
+    check_certified_boundary_flush(1, false).await;
 }
 
-async fn check_certified_boundary_flush(child_count: usize) {
+#[tokio::test]
+async fn failed_prune_enqueue_preserves_the_confirmed_child_for_retry() {
+    check_certified_boundary_flush(1, true).await;
+}
+
+async fn check_certified_boundary_flush(child_count: usize, disconnect_pruner: bool) {
     let mut harness = TestHarness::new(MAINNET.clone());
     harness.tree.writer_fence.enable_qualified_for_test();
     harness.tree.writer_fence.set_publication_batch_for_test(4, Duration::from_secs(60));
@@ -309,9 +314,16 @@ async fn check_certified_boundary_flush(child_count: usize) {
         .action_rx
         .try_iter()
         .any(|action| matches!(action, PersistenceAction::SaveCertifiedBlocks(..))));
-    let (publication, tip) = if child_count == 1 { (first, first_id) } else { (last, last_id) };
-    let flush = tokio::spawn(async move { publication.flush_persistence().await });
-    drive_writer_fence(&mut harness, flush).await.unwrap();
+    let (tip, first) = if child_count == 1 {
+        let flush = tokio::spawn(async move { (first.flush_persistence().await, first) });
+        let (result, first) = drive_writer_fence(&mut harness, flush).await;
+        result.unwrap();
+        (first_id, Some(first))
+    } else {
+        let flush = tokio::spawn(async move { last.flush_persistence().await });
+        drive_writer_fence(&mut harness, flush).await.unwrap();
+        (last_id, None)
+    };
     let save = harness
         .action_rx
         .try_iter()
@@ -325,6 +337,34 @@ async fn check_certified_boundary_flush(child_count: usize) {
     assert_eq!(save.new_partial_state_trie(), tip.number);
     assert_eq!(save.persist_rest_blocks().len(), child_count);
     assert_eq!(save.last_block(), tip);
+
+    if let Some(first) = first {
+        harness.persist_blocks(vec![save.persist_rest_blocks()[0].recovered_block().clone()]);
+        harness.provider.enable_database_provider();
+        harness.tree.persistence_state.last_persisted_block = first_id;
+        harness.tree.persistence_state.last_state_trie_persisted_block = first_id;
+        if disconnect_pruner {
+            let (_, unused) = channel();
+            drop(std::mem::replace(&mut harness.action_rx, unused));
+            let complete = tokio::spawn(async move { (first.finish_persisted().await, first) });
+            let (result, first) = drive_writer_fence(&mut harness, complete).await;
+            assert_matches!(result, Err(WriterFenceError::Persistence { .. }));
+            let retry = tokio::spawn(async move { first.finish_persisted().await });
+            assert_matches!(
+                drive_writer_fence(&mut harness, retry).await,
+                Err(WriterFenceError::Persistence { .. })
+            );
+            return
+        }
+        let complete = tokio::spawn(async move { first.finish_persisted().await });
+        drive_writer_fence(&mut harness, complete).await.unwrap();
+        assert!(harness.tree.writer_fence.has_deferred_publications());
+        assert_matches!(
+            harness.action_rx.try_recv(),
+            Ok(PersistenceAction::PruneConfirmedPrefix(request))
+                if request.number_for_test() == first_id.number
+        );
+    }
 }
 
 #[tokio::test]

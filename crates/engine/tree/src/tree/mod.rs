@@ -1997,12 +1997,12 @@ where
         if actual != child {
             return Err(WriterFenceError::HeadMismatch { expected: child, actual })
         }
+        // The persistence service processes this request in FIFO order and prunes at the
+        // confirmed child, even when a newer child is already saved or waiting to be saved.
+        self.persistence
+            .prune_confirmed_prefix(child.number)
+            .map_err(|error| WriterFenceError::Persistence { message: error.to_string() })?;
         self.writer_fence.complete_deferred_publication();
-        if !self.writer_fence.has_deferred_publications() {
-            self.persistence
-                .prune_confirmed_prefix(child.number)
-                .map_err(|error| WriterFenceError::Persistence { message: error.to_string() })?;
-        }
         Ok(())
     }
 
