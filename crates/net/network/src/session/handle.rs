@@ -365,6 +365,8 @@ pub enum SessionCommand<N: NetworkPrimitives> {
 pub enum ActiveSessionMessage<N: NetworkPrimitives> {
     /// Session was gracefully disconnected.
     Disconnected {
+        /// The internal identifier for the disconnected session
+        session_id: SessionId,
         /// The remote node's public key
         peer_id: PeerId,
         /// The remote node's socket address
@@ -372,6 +374,8 @@ pub enum ActiveSessionMessage<N: NetworkPrimitives> {
     },
     /// Session was closed due an error
     ClosedOnConnectionError {
+        /// The internal identifier for the closed session
+        session_id: SessionId,
         /// The remote node's public key
         peer_id: PeerId,
         /// The remote node's socket address

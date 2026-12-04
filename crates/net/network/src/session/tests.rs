@@ -585,7 +585,12 @@ async fn canceled_completed_dial_sends_disconnect() {
 #[tokio::test]
 async fn inbound_capacity_rejection_preserves_outbound_attempt() {
     for allow in [false, true] {
-        let (mut incoming, mut outgoing) = pending_connection_pair().await;
+        let (mut incoming, mut outgoing) = loop {
+            let (incoming, outgoing) = pending_connection_pair().await;
+            if incoming.hello_message.id > outgoing.hello_message.id {
+                break (incoming, outgoing)
+            }
+        };
         let peer_id = outgoing.hello_message.id;
         let outbound_id = incoming.next_id();
         let (tx, mut rx) = oneshot::channel();
@@ -637,5 +642,129 @@ async fn inbound_capacity_rejection_preserves_outbound_attempt() {
                 .unwrap_err();
             assert!(matches!(error, P2PStreamError::Disconnected(DisconnectReason::TooManyPeers)));
         }
+    }
+}
+
+#[tokio::test]
+async fn simultaneous_mutual_dial_converges_on_canonical_session() {
+    // Test all four handshake-completion orderings between two peers dialing each other at once.
+    // Without deterministic PeerId tie-breaking, (out_first, out_first) and (in_first, in_first)
+    // both drop both sessions as AlreadyConnected.
+    for (low_out_first, high_out_first) in [
+        (true, true),
+        (false, false),
+        (true, false),
+        (false, true),
+    ] {
+        let (mut low, mut high) = {
+            let a = session_manager();
+            let b = session_manager();
+            if a.hello_message.id < b.hello_message.id {
+                (a, b)
+            } else {
+                (b, a)
+            }
+        };
+        let low_id = low.hello_message.id;
+        let high_id = high.hello_message.id;
+        assert!(low_id < high_id);
+
+        let low_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let high_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        // Both peers simultaneously initiate outbound dials to each other.
+        low.dial_outbound(high_listener.local_addr().unwrap(), high_id);
+        high.dial_outbound(low_listener.local_addr().unwrap(), low_id);
+
+        let ((low_in, low_in_addr), (high_in, high_in_addr)) = tokio::join!(
+            async {
+                tokio::time::timeout(Duration::from_secs(5), low_listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            },
+            async {
+                tokio::time::timeout(Duration::from_secs(5), high_listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        );
+        low.on_incoming(low_in, low_in_addr).unwrap();
+        high.on_incoming(high_in, high_in_addr).unwrap();
+
+        // Collect both completed pending handshakes on each side before feeding them in the
+        // target arrival order.
+        async fn recv_two(
+            sm: &mut SessionManager<EthNetworkPrimitives>,
+        ) -> (PendingSessionEvent<EthNetworkPrimitives>, PendingSessionEvent<EthNetworkPrimitives>)
+        {
+            let e1 = tokio::time::timeout(Duration::from_secs(5), sm.pending_session_rx.next())
+                .await
+                .unwrap()
+                .unwrap();
+            let e2 = tokio::time::timeout(Duration::from_secs(5), sm.pending_session_rx.next())
+                .await
+                .unwrap()
+                .unwrap();
+            (e1, e2)
+        }
+        let (low_a, low_b) = recv_two(&mut low).await;
+        let (high_a, high_b) = recv_two(&mut high).await;
+
+        let order = |a: PendingSessionEvent<EthNetworkPrimitives>,
+                     b: PendingSessionEvent<EthNetworkPrimitives>,
+                     out_first: bool| {
+            let a_is_out = matches!(
+                &a,
+                PendingSessionEvent::Established { direction, .. } if direction.is_outgoing()
+            );
+            if a_is_out == out_first {
+                [a, b]
+            } else {
+                [b, a]
+            }
+        };
+
+        for ev in order(low_a, low_b, low_out_first) {
+            low.pending_sessions_tx.send(ev).await.unwrap();
+        }
+        for ev in order(high_a, high_b, high_out_first) {
+            high.pending_sessions_tx.send(ev).await.unwrap();
+        }
+
+        // Drain events on both managers until quiescent, allowing any superseded session
+        // disconnect to propagate across loopback TCP.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+        while tokio::time::Instant::now() < deadline {
+            let mut progressed = false;
+            while let Poll::Ready(_ev) = low.poll(&mut Context::from_waker(Waker::noop()), |_| None)
+            {
+                progressed = true;
+            }
+            while let Poll::Ready(_ev) =
+                high.poll(&mut Context::from_waker(Waker::noop()), |_| None)
+            {
+                progressed = true;
+            }
+            if !progressed {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        let low_session = low.active_sessions.get(&high_id).unwrap_or_else(|| {
+            panic!("low lost active session for ordering ({low_out_first}, {high_out_first})")
+        });
+        let high_session = high.active_sessions.get(&low_id).unwrap_or_else(|| {
+            panic!("high lost active session for ordering ({low_out_first}, {high_out_first})")
+        });
+        assert!(
+            low_session.direction.is_outgoing(),
+            "smaller PeerId must converge on Outgoing for ordering ({low_out_first}, {high_out_first})"
+        );
+        assert!(
+            high_session.direction.is_incoming(),
+            "larger PeerId must converge on Incoming for ordering ({low_out_first}, {high_out_first})"
+        );
     }
 }

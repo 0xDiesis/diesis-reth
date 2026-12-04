@@ -686,6 +686,11 @@ impl PeersManager {
         peer_id: &PeerId,
         err: &PendingSessionHandshakeError,
     ) {
+        // An incoming connection may already be active while a canonical outgoing attempt was
+        // still in flight; ignore failure of the obsolete outgoing attempt.
+        if self.peers.get(peer_id).is_some_and(|peer| peer.state.is_incoming()) {
+            return
+        }
         if matches!(
             err,
             PendingSessionHandshakeError::Ecies(_) | PendingSessionHandshakeError::Timeout

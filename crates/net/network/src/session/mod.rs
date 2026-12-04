@@ -40,6 +40,7 @@ use reth_tasks::Runtime;
 use rustc_hash::FxHashMap;
 use secp256k1::SecretKey;
 use std::{
+    collections::VecDeque,
     future::Future,
     net::SocketAddr,
     sync::{atomic::AtomicU64, Arc},
@@ -121,6 +122,9 @@ pub struct SessionManager<N: NetworkPrimitives> {
     active_session_rx: ReceiverStream<ActiveSessionMessage<N>>,
     /// Number of active session events returned since pending sessions were last polled.
     active_events_in_row: u32,
+    /// Events queued for immediate delivery on the next poll (e.g., an established canonical
+    /// session following a superseded simultaneous-dial session's disconnect).
+    queued_events: VecDeque<SessionEvent<N>>,
     /// Additional `RLPx` sub-protocols to be used by the session manager.
     extra_protocols: RlpxSubProtocols,
     /// Tracks the ongoing graceful disconnections attempts for incoming connections.
@@ -186,6 +190,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
             active_session_tx: MeteredPollSender::new(active_session_tx, "network_active_session"),
             active_session_rx: ReceiverStream::new(active_session_rx),
             active_events_in_row: 0,
+            queued_events: VecDeque::new(),
             extra_protocols,
             disconnections_counter: Default::default(),
             metrics: Default::default(),
@@ -503,6 +508,13 @@ impl<N: NetworkPrimitives> SessionManager<N> {
         });
     }
 
+    /// Deterministic tie-breaker for simultaneous mutual dials: the peer with
+    /// the lexicographically smaller [`PeerId`] keeps its outgoing connection,
+    /// while the peer with the larger [`PeerId`] keeps the incoming connection.
+    fn prefers_incoming_over_outgoing(&self, peer_id: PeerId) -> bool {
+        self.hello_message.id > peer_id
+    }
+
     /// This polls all the session handles and returns [`SessionEvent`].
     ///
     /// Active sessions are prioritized, but after [`DEFAULT_BUDGET_PRIORITIZED_EVENTS`] active
@@ -515,6 +527,10 @@ impl<N: NetworkPrimitives> SessionManager<N> {
         cx: &mut Context<'_>,
         inbound_session_rejection: impl Fn(PeerId) -> Option<DisconnectReason>,
     ) -> Poll<SessionEvent<N>> {
+        if let Some(event) = self.queued_events.pop_front() {
+            return Poll::Ready(event)
+        }
+
         if self.active_events_in_row >= DEFAULT_BUDGET_PRIORITIZED_EVENTS {
             self.active_events_in_row = 0;
             if let Poll::Ready(event) =
@@ -535,48 +551,75 @@ impl<N: NetworkPrimitives> SessionManager<N> {
 
     /// Polls the next event from the active sessions.
     fn poll_active_session_event(&mut self, cx: &mut Context<'_>) -> Poll<SessionEvent<N>> {
-        match self.active_session_rx.poll_next_unpin(cx) {
-            Poll::Pending => {}
-            Poll::Ready(None) => {
-                unreachable!("Manager holds both channel halves.")
-            }
-            Poll::Ready(Some(event)) => {
-                return match event {
-                    ActiveSessionMessage::Disconnected { peer_id, remote_addr } => {
+        loop {
+            match self.active_session_rx.poll_next_unpin(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    unreachable!("Manager holds both channel halves.")
+                }
+                Poll::Ready(Some(event)) => match event {
+                    ActiveSessionMessage::Disconnected { session_id, peer_id, remote_addr } => {
+                        if !self
+                            .active_sessions
+                            .get(&peer_id)
+                            .is_some_and(|session| session.session_id == session_id)
+                        {
+                            trace!(
+                                target: "net::session",
+                                ?session_id,
+                                ?peer_id,
+                                "ignoring disconnect from superseded active session"
+                            );
+                            continue
+                        }
                         trace!(
                             target: "net::session",
                             ?peer_id,
                             "gracefully disconnected active session."
                         );
                         self.remove_active_session(&peer_id);
-                        Poll::Ready(SessionEvent::Disconnected { peer_id, remote_addr })
+                        return Poll::Ready(SessionEvent::Disconnected { peer_id, remote_addr })
                     }
                     ActiveSessionMessage::ClosedOnConnectionError {
+                        session_id,
                         peer_id,
                         remote_addr,
                         error,
                     } => {
+                        if !self
+                            .active_sessions
+                            .get(&peer_id)
+                            .is_some_and(|session| session.session_id == session_id)
+                        {
+                            trace!(
+                                target: "net::session",
+                                ?session_id,
+                                ?peer_id,
+                                %error,
+                                "ignoring error close from superseded active session"
+                            );
+                            continue
+                        }
                         trace!(target: "net::session", ?peer_id, %error,"closed session.");
                         self.remove_active_session(&peer_id);
-                        Poll::Ready(SessionEvent::SessionClosedOnConnectionError {
+                        return Poll::Ready(SessionEvent::SessionClosedOnConnectionError {
                             remote_addr,
                             peer_id,
                             error,
                         })
                     }
                     ActiveSessionMessage::ValidMessage { peer_id, message } => {
-                        Poll::Ready(SessionEvent::ValidMessage { peer_id, message })
+                        return Poll::Ready(SessionEvent::ValidMessage { peer_id, message })
                     }
                     ActiveSessionMessage::BadMessage { peer_id } => {
-                        Poll::Ready(SessionEvent::BadMessage { peer_id })
+                        return Poll::Ready(SessionEvent::BadMessage { peer_id })
                     }
                     ActiveSessionMessage::ProtocolBreach { peer_id } => {
-                        Poll::Ready(SessionEvent::ProtocolBreach { peer_id })
+                        return Poll::Ready(SessionEvent::ProtocolBreach { peer_id })
                     }
-                }
+                },
             }
         }
-        Poll::Pending
     }
 
     /// Polls the next event from the pending sessions.
@@ -618,27 +661,67 @@ impl<N: NetworkPrimitives> SessionManager<N> {
                 client_id,
                 peer_listen_port,
             } => {
-                // If there's already a session to the peer then we disconnect right away
-                if self.active_sessions.contains_key(&peer_id) {
-                    trace!(
-                        target: "net::session",
-                        ?session_id,
-                        ?remote_addr,
-                        ?peer_id,
-                        ?direction,
-                        "already connected"
-                    );
+                // If there's already an active session to the peer, break simultaneous-dial
+                // ties deterministically by PeerId so both sides converge on one connection
+                // instead of dropping both as duplicates.
+                let mut superseded_remote_addr = None;
+                if let Some(existing) = self.active_sessions.get(&peer_id) {
+                    let new_supersedes_existing =
+                        existing.established.elapsed() < self.pending_session_timeout &&
+                            match (existing.direction.is_incoming(), direction.is_incoming()) {
+                                (false, true) => self.prefers_incoming_over_outgoing(peer_id),
+                                (true, false) => !self.prefers_incoming_over_outgoing(peer_id),
+                                _ => false,
+                            };
+                    if !new_supersedes_existing {
+                        trace!(
+                            target: "net::session",
+                            ?session_id,
+                            ?remote_addr,
+                            ?peer_id,
+                            ?direction,
+                            "already connected"
+                        );
 
-                    self.disconnect_pending_connection(conn, DisconnectReason::AlreadyConnected);
+                        self.disconnect_pending_connection(
+                            conn,
+                            DisconnectReason::AlreadyConnected,
+                        );
 
-                    return Poll::Ready(SessionEvent::AlreadyConnected {
-                        peer_id,
-                        remote_addr,
-                        direction,
-                    })
-                }
+                        return Poll::Ready(SessionEvent::AlreadyConnected {
+                            peer_id,
+                            remote_addr,
+                            direction,
+                        })
+                    }
 
-                if direction.is_incoming() {
+                    if direction.is_incoming() &&
+                        let Some(reason) = inbound_session_rejection(peer_id)
+                    {
+                        self.disconnect_pending_connection(conn, reason);
+                        return Poll::Ready(SessionEvent::IncomingPendingSessionClosed {
+                            remote_addr,
+                            error: None,
+                        })
+                    }
+
+                    if let Some(old) = self.remove_active_session(&peer_id) {
+                        trace!(
+                            target: "net::session",
+                            old_session_id = ?old.session_id,
+                            old_direction = ?old.direction,
+                            new_session_id = ?session_id,
+                            new_direction = ?direction,
+                            ?peer_id,
+                            "superseding non-canonical active session after simultaneous dial"
+                        );
+                        old.disconnect(Some(DisconnectReason::AlreadyConnected));
+                        superseded_remote_addr = Some(old.remote_addr);
+                    }
+                    if direction.is_incoming() && self.prefers_incoming_over_outgoing(peer_id) {
+                        self.cancel_pending_outbound(peer_id);
+                    }
+                } else if direction.is_incoming() {
                     if let Some(reason) = inbound_session_rejection(peer_id) {
                         self.disconnect_pending_connection(conn, reason);
                         return Poll::Ready(SessionEvent::IncomingPendingSessionClosed {
@@ -646,7 +729,9 @@ impl<N: NetworkPrimitives> SessionManager<N> {
                             error: None,
                         })
                     }
-                    self.cancel_pending_outbound(peer_id);
+                    if self.prefers_incoming_over_outgoing(peer_id) {
+                        self.cancel_pending_outbound(peer_id);
+                    }
                 }
 
                 let (commands_tx, commands_rx) = mpsc::channel(self.session_command_buffer);
@@ -745,7 +830,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
                     self.metrics.total_dial_successes.increment(1);
                 }
 
-                Poll::Ready(SessionEvent::SessionEstablished {
+                let established = SessionEvent::SessionEstablished {
                     peer_id,
                     remote_addr,
                     client_version,
@@ -757,7 +842,15 @@ impl<N: NetworkPrimitives> SessionManager<N> {
                     timeout,
                     range_info: remote_range_info,
                     supports_snap,
-                })
+                };
+                if let Some(old_remote_addr) = superseded_remote_addr {
+                    self.queued_events.push_back(established);
+                    return Poll::Ready(SessionEvent::Disconnected {
+                        peer_id,
+                        remote_addr: old_remote_addr,
+                    })
+                }
+                Poll::Ready(established)
             }
             PendingSessionEvent::Disconnected { remote_addr, session_id, direction, error } => {
                 trace!(

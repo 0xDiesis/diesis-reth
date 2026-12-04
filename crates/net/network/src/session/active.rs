@@ -668,6 +668,7 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
     fn emit_disconnect(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         trace!(target: "net::session", remote_peer_id=?self.remote_peer_id, "emitting disconnect");
         let msg = ActiveSessionMessage::Disconnected {
+            session_id: self.session_id,
             peer_id: self.remote_peer_id,
             remote_addr: self.remote_addr,
         };
@@ -679,6 +680,7 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
     /// Report back that this session has been closed due to an error
     fn close_on_error(&mut self, error: EthStreamError, cx: &mut Context<'_>) -> Poll<()> {
         let msg = ActiveSessionMessage::ClosedOnConnectionError {
+            session_id: self.session_id,
             peer_id: self.remote_peer_id,
             remote_addr: self.remote_addr,
             error,
