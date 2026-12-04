@@ -1452,6 +1452,7 @@ mod tests {
     use rand::{rngs::StdRng, seq::IndexedRandom, Rng, SeedableRng};
     use reth_eth_wire::EthVersion;
     use reth_ethereum_primitives::{PooledTransactionVariant, TransactionSigned};
+    use reth_primitives_traits::transaction::TxHashRef;
     use reth_transaction_pool::test_utils::MockTransactionFactory;
     use tokio::sync::mpsc;
 

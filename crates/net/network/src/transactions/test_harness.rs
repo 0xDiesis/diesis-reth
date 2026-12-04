@@ -191,6 +191,7 @@ mod tests {
     use futures::StreamExt;
     use reth_eth_wire::NewPooledTransactionHashes68;
     use reth_network_p2p::error::RequestError;
+    use reth_primitives_traits::transaction::TxHashRef;
     use reth_transaction_pool::{test_utils::TransactionGenerator, TransactionPool};
 
     const PEER_A: PeerId = PeerId::repeat_byte(1);

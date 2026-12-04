@@ -2442,6 +2442,142 @@ mod tests {
         assert_eq!(request.0, [accepted, later]);
     }
 
+    #[tokio::test]
+    async fn ml_dsa_0x70_transaction_announces_fetches_wire_roundtrips_and_imports() {
+        use alloy_eips::{eip2718::Encodable2718, Typed2718};
+        use alloy_primitives::{Address, Bytes, Signature, TxKind, U256};
+        use alloy_rlp::{Decodable, Encodable};
+        use reth_ethereum_primitives::{
+            tx_ml_dsa::{ML_DSA_44_PUBKEY_LEN, ML_DSA_44_SIGNATURE_LEN},
+            PooledTransactionVariant, Transaction as ConsensusTx, TransactionSigned, TxMlDsa,
+            ML_DSA_TX_TYPE_ID,
+        };
+        use reth_primitives_traits::{transaction::TxHashRef, SignerRecoverable};
+        use reth_transaction_pool::{EthPooledTransaction, PoolTransaction, TransactionOrigin};
+
+        let pubkey = Bytes::from(vec![0x42; ML_DSA_44_PUBKEY_LEN]);
+        let sender = Address::from_slice(&alloy_primitives::keccak256(&pubkey)[12..]);
+        let ml_dsa = TxMlDsa {
+            chain_id: 1,
+            nonce: 0,
+            max_priority_fee_per_gas: 1_000_000_000,
+            max_fee_per_gas: 2_000_000_000,
+            gas_limit: 2_000_000,
+            to: TxKind::Call(Address::repeat_byte(0x11)),
+            value: U256::ZERO,
+            input: Bytes::new(),
+            access_list: Default::default(),
+            sender,
+            ml_dsa_level: 44,
+            pubkey,
+            ml_dsa_signature: Bytes::from(vec![0x33; ML_DSA_44_SIGNATURE_LEN]),
+        };
+        let signed = TransactionSigned::new_unhashed(
+            ConsensusTx::MlDsa(ml_dsa),
+            Signature::new(U256::ZERO, U256::ZERO, false),
+        );
+        let expected_hash = *signed.tx_hash();
+        let recovered =
+            SignerRecoverable::try_into_recovered(signed).expect("recover 0x70 sender");
+        let pool_tx = EthPooledTransaction::try_from_consensus(recovered)
+            .expect("convert 0x70 consensus tx to EthPooledTransaction");
+        let size = pool_tx.encoded_length();
+
+        // Source node: add 0x70 tx to a propagating pool and serve it via GetPooledTransactions.
+        let secret_key = SecretKey::new(&mut rand::rng());
+        let source_cfg = NetworkConfigBuilder::new(secret_key, Runtime::test())
+            .listener_port(0)
+            .disable_discovery()
+            .build(NoopProvider::default());
+        let source_pool = Pool::new(
+            OkValidator::default().set_propagate_transactions(true),
+            CoinbaseTipOrdering::default(),
+            InMemoryBlobStore::default(),
+            Default::default(),
+        );
+        let source_tx_cfg = source_cfg.transactions_manager_config.clone();
+        let (_source_handle, _source_net, mut source, _) = NetworkManager::new(source_cfg)
+            .await
+            .unwrap()
+            .into_builder()
+            .transactions(source_pool, source_tx_cfg)
+            .split_with_handle();
+        source
+            .pool
+            .add_transaction(TransactionOrigin::Local, pool_tx)
+            .await
+            .expect("add 0x70 tx to source pool");
+        let source_peer_id = PeerId::repeat_byte(2);
+        let (source_peer, _source_rx) = new_mock_session(source_peer_id, EthVersion::Eth68);
+        source.peers.insert(source_peer_id, source_peer);
+        let (resp_tx, resp_rx) = oneshot::channel();
+        source.on_get_pooled_transactions(
+            source_peer_id,
+            GetPooledTransactions(vec![expected_hash]),
+            resp_tx,
+        );
+        let served = resp_rx.await.unwrap().expect("serve 0x70 pooled tx");
+        assert_eq!(served.0.len(), 1);
+        assert_eq!(served.0[0].ty(), ML_DSA_TX_TYPE_ID);
+        assert_eq!(*served.0[0].tx_hash(), expected_hash);
+
+        // Wire round-trip via RLP PooledTransactions (verifies 0x70 RLP string header).
+        let mut wire_bytes = Vec::new();
+        served.encode(&mut wire_bytes);
+        let decoded_wire =
+            PooledTransactions::<PooledTransactionVariant>::decode(&mut wire_bytes.as_slice())
+                .expect("decode RLP PooledTransactions containing 0x70 tx");
+        assert_eq!(decoded_wire.0.len(), 1);
+        assert_eq!(*decoded_wire.0[0].tx_hash(), expected_hash);
+        assert_eq!(decoded_wire.0[0].encoded_2718().len(), size);
+
+        // Receiver node: accept eth/68 announcement with type 0x70 through strict filter,
+        // issue GetPooledTransactions, deliver wire-decoded response, and import into pool.
+        let (mut receiver, _receiver_net) = new_eth_tx_manager().await;
+        let peer_id = PeerId::repeat_byte(1);
+        let (peer, mut rx) = new_mock_session(peer_id, EthVersion::Eth68);
+        receiver.peers.insert(peer_id, peer);
+        receiver.on_new_pooled_transaction_hashes(
+            peer_id,
+            NewPooledTransactionHashes68 {
+                types: vec![ML_DSA_TX_TYPE_ID],
+                sizes: vec![size],
+                hashes: vec![expected_hash],
+            }
+            .into(),
+        );
+        poll_fn(|cx| {
+            let _ = receiver.poll_unpin(cx);
+            Poll::Ready(())
+        })
+        .await;
+        let PeerRequest::GetPooledTransactions { request, response } = rx
+            .try_recv()
+            .expect("strict filter must accept 0x70 announcement and request tx")
+        else {
+            panic!("expected GetPooledTransactions request")
+        };
+        assert_eq!(request.0, vec![expected_hash]);
+        response.send(Ok(decoded_wire)).unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while receiver.pool.get(&expected_hash).is_none() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "receiver pool must import wire-delivered 0x70 ML-DSA transaction"
+            );
+            poll_fn(|cx| {
+                let _ = receiver.poll_unpin(cx);
+                Poll::Ready(())
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let imported = receiver.pool.get(&expected_hash).unwrap();
+        assert_eq!(imported.sender(), sender);
+        assert_eq!(imported.transaction.ty(), ML_DSA_TX_TYPE_ID);
+    }
+
     async fn new_eth_tx_manager() -> (
         TransactionsManager<EthTestPool, EthNetworkPrimitives>,
         NetworkManager<EthNetworkPrimitives>,

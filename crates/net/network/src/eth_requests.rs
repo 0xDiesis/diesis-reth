@@ -2076,7 +2076,7 @@ mod tests {
     /// Creates a receipt whose single log carries `data_len` bytes of data.
     fn receipt_with_data(data_len: usize) -> Receipt {
         Receipt {
-            tx_type: TxType::Legacy,
+            tx_type: TxType::Legacy.into(),
             success: true,
             cumulative_gas_used: 21_000,
             logs: vec![Log {
