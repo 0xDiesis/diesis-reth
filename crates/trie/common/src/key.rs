@@ -82,9 +82,14 @@ pub fn key_hash_cache_stats() -> KeyHashCacheStats {
 }
 
 #[cfg(feature = "std")]
+const ADDRESS_CACHE_CAPACITY: usize = 1 << 11;
+#[cfg(feature = "std")]
+const STORAGE_KEY_CACHE_CAPACITY: usize = 1 << 12;
+
+#[cfg(feature = "std")]
 thread_local! {
-    static ADDRESS_HASHES: KeyHashCache<20, { 1 << 14 }> = KeyHashCache::new();
-    static STORAGE_KEY_HASHES: KeyHashCache<32, { 1 << 16 }> = KeyHashCache::new();
+    static ADDRESS_HASHES: KeyHashCache<20, ADDRESS_CACHE_CAPACITY> = KeyHashCache::new();
+    static STORAGE_KEY_HASHES: KeyHashCache<32, STORAGE_KEY_CACHE_CAPACITY> = KeyHashCache::new();
 }
 
 #[cfg(feature = "std")]
@@ -199,8 +204,14 @@ mod tests {
 
     #[cfg(feature = "std")]
     #[test]
-    fn key_hash_cache_stays_heap_allocated_on_small_thread_stacks() {
-        assert!(core::mem::size_of::<KeyHashCache<32, { 1 << 16 }>>() <= 64);
+    fn key_hash_cache_stays_heap_allocated_and_bounded_per_thread() {
+        assert!(core::mem::size_of::<KeyHashCache<32, STORAGE_KEY_CACHE_CAPACITY>>() <= 64);
+        let per_thread_bytes = ADDRESS_CACHE_CAPACITY * core::mem::size_of::<KeyHashEntry<20>>() +
+            STORAGE_KEY_CACHE_CAPACITY * core::mem::size_of::<KeyHashEntry<32>>();
+        assert!(
+            per_thread_bytes <= 512 * 1024,
+            "per-thread key hash cache exceeded 512 KiB: {per_thread_bytes} bytes"
+        );
         std::thread::Builder::new()
             .stack_size(256 * 1024)
             .spawn(|| {
