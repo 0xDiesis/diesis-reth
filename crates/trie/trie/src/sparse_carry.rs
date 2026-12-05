@@ -142,7 +142,7 @@ impl SparseStateRootCarry {
         let mut trie = if let Some(index) = entry {
             let entry = self.retained.remove(index).expect("exact parent is retained");
             let trie_bytes = entry.trie.bytes;
-            if trie_bytes <= self.max_bytes - trie_bytes {
+            if trie_bytes <= self.max_bytes / 2 {
                 let trie = Arc::clone(&entry.trie);
                 // Keep the exact parent ahead of older states when the mutable copy grows.
                 self.retained.push_back(entry);
