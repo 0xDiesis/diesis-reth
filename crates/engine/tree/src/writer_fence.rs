@@ -4,10 +4,13 @@ use crate::tree::TreeOutcome;
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{keccak256, B256};
 use alloy_rpc_types_engine::{ForkchoiceState, ForkchoiceUpdated};
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Receiver, Sender, TrySendError};
+use futures::FutureExt as _;
+use parking_lot::Mutex;
 use rand::TryRngCore;
 use reth_engine_primitives::OnForkChoiceUpdated;
 use reth_payload_primitives::PayloadTypes;
+use reth_tasks::shutdown::{self, Shutdown, Signal};
 #[cfg(unix)]
 use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
 use std::{
@@ -16,10 +19,13 @@ use std::{
     io::{Read, Write},
     marker::PhantomData,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 
 static NEXT_ACTOR_INCARNATION: AtomicU64 = AtomicU64::new(1);
 static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(1);
@@ -38,10 +44,10 @@ pub enum WriterFenceError {
     /// The exact engine actor is unavailable.
     #[error("engine writer-fence actor is unavailable")]
     EngineUnavailable,
-    /// The bounded control ingress is full.
+    /// A bounded control ingress is full.
     #[error("engine writer-fence control queue is full (capacity {capacity})")]
     QueueFull {
-        /// Fixed capacity of the actor's private control queue.
+        /// Capacity available to the request on the actor's private control ingress.
         capacity: usize,
     },
     /// The actor reply was lost, so the operation's outcome is ambiguous.
@@ -293,11 +299,12 @@ impl ReleaseFenceReceipt {
 #[derive(Debug)]
 pub struct WriterFenceRequest<T: PayloadTypes> {
     command: WriterFenceCommand<T>,
+    _held_slot: Option<OwnedSemaphorePermit>,
 }
 
 impl<T: PayloadTypes> WriterFenceRequest<T> {
     const fn new(command: WriterFenceCommand<T>) -> Self {
-        Self { command }
+        Self { command, _held_slot: None }
     }
 
     pub(crate) fn into_command(self) -> WriterFenceCommand<T> {
@@ -378,24 +385,106 @@ pub(crate) enum WriterFenceCommand<T: PayloadTypes> {
     },
 }
 
+#[derive(Debug, Clone, Copy)]
+enum HeldAdmission {
+    /// Consuming a release or finishing the exclusive publication.
+    Exclusive,
+    /// Publication commands that may overlap or target a deferred session.
+    Shared,
+    ActiveForkchoice(u64),
+    ActiveDefer(u64),
+}
+
+#[derive(Debug)]
+struct HeldSlots {
+    active_publication: Mutex<Option<u64>>,
+    forkchoice: Arc<Semaphore>,
+    defer: Arc<Semaphore>,
+    shared: Arc<Semaphore>,
+}
+
+/// The actor keeps both channels connected for its entire lifetime.
+#[derive(Debug)]
+pub(crate) struct WriterFenceReceivers<T: PayloadTypes> {
+    pub(crate) intake: Receiver<WriterFenceRequest<T>>,
+    pub(crate) held: Receiver<WriterFenceRequest<T>>,
+    handle: WriterFenceHandle<T>,
+    _shutdown: Signal,
+}
+
+impl<T: PayloadTypes> WriterFenceReceivers<T> {
+    pub(crate) fn set_active_publication(&self, operation: Option<u64>) {
+        *self.handle.held_slots.active_publication.lock() = operation;
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl<T: PayloadTypes> WriterFenceReceivers<T> {
+    pub(crate) fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<WriterFenceRequest<T>, crossbeam_channel::RecvTimeoutError> {
+        crossbeam_channel::select_biased! {
+            recv(self.held) -> request => request.map_err(|_| crossbeam_channel::RecvTimeoutError::Disconnected),
+            recv(self.intake) -> request => request.map_err(|_| crossbeam_channel::RecvTimeoutError::Disconnected),
+            default(timeout) => Err(crossbeam_channel::RecvTimeoutError::Timeout),
+        }
+    }
+
+    pub(crate) fn try_recv(
+        &self,
+    ) -> Result<WriterFenceRequest<T>, crossbeam_channel::TryRecvError> {
+        self.held.try_recv().or_else(|_| self.intake.try_recv())
+    }
+}
+
 /// Handle bound to one running engine-tree actor.
 #[derive(Debug)]
 pub struct WriterFenceHandle<T: PayloadTypes> {
-    sender: Sender<WriterFenceRequest<T>>,
+    intake_sender: Sender<WriterFenceRequest<T>>,
+    held_sender: Sender<WriterFenceRequest<T>>,
+    held_slots: Arc<HeldSlots>,
+    shutdown: Shutdown,
     actor: u64,
 }
 
 impl<T: PayloadTypes> Clone for WriterFenceHandle<T> {
     fn clone(&self) -> Self {
-        Self { sender: self.sender.clone(), actor: self.actor }
+        Self {
+            intake_sender: self.intake_sender.clone(),
+            held_sender: self.held_sender.clone(),
+            held_slots: self.held_slots.clone(),
+            shutdown: self.shutdown.clone(),
+            actor: self.actor,
+        }
     }
 }
 
 impl<T: PayloadTypes> WriterFenceHandle<T> {
     const CONTROL_CAPACITY: usize = 32;
+    const SHARED_HELD_CAPACITY: usize = MAX_DEFERRED_PUBLICATIONS + 1;
+    // One slot each for active forkchoice, active defer, and an exclusive consuming transition.
+    const HELD_CAPACITY: usize = Self::SHARED_HELD_CAPACITY + 3;
 
-    pub(crate) const fn new(sender: Sender<WriterFenceRequest<T>>, actor: u64) -> Self {
-        Self { sender, actor }
+    pub(crate) fn channel(actor: u64) -> (Self, WriterFenceReceivers<T>) {
+        let (intake_sender, intake) = crossbeam_channel::bounded(Self::CONTROL_CAPACITY);
+        let (held_sender, held) = crossbeam_channel::bounded(Self::HELD_CAPACITY);
+        let (signal, shutdown) = shutdown::signal();
+        let handle = Self {
+            intake_sender,
+            held_sender,
+            held_slots: Arc::new(HeldSlots {
+                active_publication: Mutex::new(None),
+                forkchoice: Arc::new(Semaphore::new(1)),
+                defer: Arc::new(Semaphore::new(1)),
+                shared: Arc::new(Semaphore::new(Self::SHARED_HELD_CAPACITY)),
+            }),
+            shutdown,
+            actor,
+        };
+        let receivers =
+            WriterFenceReceivers { intake, held, handle: handle.clone(), _shutdown: signal };
+        (handle, receivers)
     }
 
     pub(crate) const fn actor(&self) -> u64 {
@@ -403,14 +492,93 @@ impl<T: PayloadTypes> WriterFenceHandle<T> {
     }
 
     fn send(&self, command: WriterFenceCommand<T>) -> Result<(), WriterFenceError> {
-        match self.sender.try_send(WriterFenceRequest::new(command)) {
+        Self::try_enqueue(
+            &self.intake_sender,
+            WriterFenceRequest::new(command),
+            Self::CONTROL_CAPACITY,
+        )
+    }
+
+    fn send_held(
+        &self,
+        command: WriterFenceCommand<T>,
+        admission: HeldAdmission,
+    ) -> Result<(), WriterFenceError> {
+        match admission {
+            // The actor cannot grant another exclusive capability until it processes this request.
+            HeldAdmission::Exclusive => self.enqueue_held(command, None),
+            HeldAdmission::Shared => self.enqueue_held_with_slot(
+                command,
+                &self.held_slots.shared,
+                WriterFenceError::QueueFull { capacity: Self::SHARED_HELD_CAPACITY },
+            ),
+            HeldAdmission::ActiveForkchoice(operation) | HeldAdmission::ActiveDefer(operation) => {
+                // Serialize enqueue with the actor retiring this operation. A retained session
+                // cannot claim a reserved slot after the actor grants its successor.
+                let active = self.held_slots.active_publication.lock();
+                if *active != Some(operation) {
+                    return Err(self.held_refusal(WriterFenceError::StaleCapability));
+                }
+                let slot = match admission {
+                    HeldAdmission::ActiveForkchoice(_) => &self.held_slots.forkchoice,
+                    _ => &self.held_slots.defer,
+                };
+                self.enqueue_held_with_slot(
+                    command,
+                    slot,
+                    WriterFenceError::Busy { phase: "publication-transition-pending" },
+                )
+            }
+        }
+    }
+
+    fn enqueue_held_with_slot(
+        &self,
+        command: WriterFenceCommand<T>,
+        slot: &Arc<Semaphore>,
+        refusal: WriterFenceError,
+    ) -> Result<(), WriterFenceError> {
+        // Keep the permit in the request so caller cancellation cannot reopen the slot.
+        let permit = slot.clone().try_acquire_owned().map_err(|_| self.held_refusal(refusal))?;
+        self.enqueue_held(command, Some(permit))
+    }
+
+    fn enqueue_held(
+        &self,
+        command: WriterFenceCommand<T>,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<(), WriterFenceError> {
+        let request = WriterFenceRequest { command, _held_slot: permit };
+        Self::try_enqueue(&self.held_sender, request, Self::HELD_CAPACITY)
+    }
+
+    fn held_refusal(&self, refusal: WriterFenceError) -> WriterFenceError {
+        if self.shutdown.clone().now_or_never().is_some() {
+            WriterFenceError::EngineUnavailable
+        } else {
+            refusal
+        }
+    }
+
+    fn try_enqueue(
+        sender: &Sender<WriterFenceRequest<T>>,
+        request: WriterFenceRequest<T>,
+        capacity: usize,
+    ) -> Result<(), WriterFenceError> {
+        match sender.try_send(request) {
             Ok(()) => Ok(()),
-            Err(crossbeam_channel::TrySendError::Full(_)) => {
-                Err(WriterFenceError::QueueFull { capacity: Self::CONTROL_CAPACITY })
-            }
-            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                Err(WriterFenceError::EngineUnavailable)
-            }
+            Err(TrySendError::Full(_)) => Err(WriterFenceError::QueueFull { capacity }),
+            Err(TrySendError::Disconnected(_)) => Err(WriterFenceError::EngineUnavailable),
+        }
+    }
+
+    async fn acknowledge<R>(&self, receiver: oneshot::Receiver<R>) -> Result<R, WriterFenceError> {
+        // The bounded crossbeam queues retain queued replies while a sender still exists.
+        // Observe actor shutdown independently and prefer a reply that already arrived.
+        tokio::select! {
+            biased;
+            reply = receiver => reply.map_err(|_| WriterFenceError::AcknowledgementDropped),
+            () = self.shutdown.clone() => Err(WriterFenceError::AcknowledgementDropped),
         }
     }
 
@@ -450,7 +618,7 @@ impl<T: PayloadTypes> WriterFenceHandle<T> {
             deferred,
             response,
         })?;
-        let operation = receiver.await.map_err(|_| WriterFenceError::AcknowledgementDropped)??;
+        let operation = self.acknowledge(receiver).await??;
         Ok(PublicationSession {
             handle: self.clone(),
             operation,
@@ -458,6 +626,7 @@ impl<T: PayloadTypes> WriterFenceHandle<T> {
             child,
             forkchoice,
             forkchoice_admitted: false,
+            deferred,
         })
     }
 
@@ -468,7 +637,7 @@ impl<T: PayloadTypes> WriterFenceHandle<T> {
     ) -> Result<AbortableRelease<T>, WriterFenceError> {
         let (response, receiver) = oneshot::channel();
         self.send(WriterFenceCommand::AcquireRelease { actor: self.actor, binding, response })?;
-        let receipt = receiver.await.map_err(|_| WriterFenceError::AcknowledgementDropped)??;
+        let receipt = self.acknowledge(receiver).await??;
         Ok(AbortableRelease { handle: self.clone(), receipt })
     }
 
@@ -487,14 +656,14 @@ impl<T: PayloadTypes> WriterFenceHandle<T> {
             expected,
             response,
         })?;
-        receiver.await.map_err(|_| WriterFenceError::AcknowledgementDropped)?
+        self.acknowledge(receiver).await?
     }
 
     /// Reserve startup backfill before the pipeline task is allowed to spawn.
     pub async fn reserve_backfill_start(&self) -> Result<BackfillStartPermit, WriterFenceError> {
         let (response, receiver) = oneshot::channel();
         self.send(WriterFenceCommand::ReserveBackfill { actor: self.actor, response })?;
-        let operation = receiver.await.map_err(|_| WriterFenceError::AcknowledgementDropped)??;
+        let operation = self.acknowledge(receiver).await??;
         Ok(BackfillStartPermit { actor: self.actor, operation })
     }
 
@@ -502,7 +671,7 @@ impl<T: PayloadTypes> WriterFenceHandle<T> {
     pub async fn open_qualified_ingress(&self) -> Result<(), WriterFenceError> {
         let (response, receiver) = oneshot::channel();
         self.send(WriterFenceCommand::OpenQualifiedIngress { actor: self.actor, response })?;
-        receiver.await.map_err(|_| WriterFenceError::AcknowledgementDropped)?
+        self.acknowledge(receiver).await?
     }
 }
 
@@ -515,6 +684,7 @@ pub struct PublicationSession<T: PayloadTypes> {
     child: BlockNumHash,
     forkchoice: ForkchoiceState,
     forkchoice_admitted: bool,
+    deferred: bool,
 }
 
 impl<T: PayloadTypes> PublicationSession<T> {
@@ -530,14 +700,17 @@ impl<T: PayloadTypes> PublicationSession<T> {
             return Err(WriterFenceError::InvalidTransition { phase: "publication-admitted" });
         }
         let (response, receiver) = oneshot::channel();
-        self.handle.send(WriterFenceCommand::TaggedForkchoice {
-            actor: self.handle.actor,
-            operation: self.operation,
-            state: self.forkchoice,
-            payload_attrs,
-            response,
-        })?;
-        let outcome = receiver.await.map_err(|_| WriterFenceError::AcknowledgementDropped)??;
+        self.handle.send_held(
+            WriterFenceCommand::TaggedForkchoice {
+                actor: self.handle.actor,
+                operation: self.operation,
+                state: self.forkchoice,
+                payload_attrs,
+                response,
+            },
+            HeldAdmission::ActiveForkchoice(self.operation),
+        )?;
+        let outcome = self.handle.acknowledge(receiver).await??;
         let result = outcome
             .outcome
             .await
@@ -552,24 +725,30 @@ impl<T: PayloadTypes> PublicationSession<T> {
     /// responsible for completion after ordered persistence.
     pub async fn defer_persistence(&self) -> Result<(), WriterFenceError> {
         let (response, receiver) = oneshot::channel();
-        self.handle.send(WriterFenceCommand::DeferPublication {
-            actor: self.handle.actor,
-            operation: self.operation,
-            response,
-        })?;
-        receiver.await.map_err(|_| WriterFenceError::AcknowledgementDropped)?
+        self.handle.send_held(
+            WriterFenceCommand::DeferPublication {
+                actor: self.handle.actor,
+                operation: self.operation,
+                response,
+            },
+            HeldAdmission::ActiveDefer(self.operation),
+        )?;
+        self.handle.acknowledge(receiver).await?
     }
 
     /// Request persistence through this admitted child without the coalescing delay.
     /// The actor dispatches the save before replying when its writer is idle.
     pub async fn flush_persistence(&self) -> Result<(), WriterFenceError> {
         let (response, receiver) = oneshot::channel();
-        self.handle.send(WriterFenceCommand::FlushPublication {
-            actor: self.handle.actor,
-            operation: self.operation,
-            response,
-        })?;
-        receiver.await.map_err(|_| WriterFenceError::AcknowledgementDropped)?
+        self.handle.send_held(
+            WriterFenceCommand::FlushPublication {
+                actor: self.handle.actor,
+                operation: self.operation,
+                response,
+            },
+            HeldAdmission::Shared,
+        )?;
+        self.handle.acknowledge(receiver).await?
     }
 
     /// Finish only after process effects, intent, overlay and parent handoff are complete.
@@ -589,14 +768,22 @@ impl<T: PayloadTypes> PublicationSession<T> {
         deferred: bool,
     ) -> Result<(), WriterFenceError> {
         let (response, receiver) = oneshot::channel();
-        self.handle.send(WriterFenceCommand::FinishPublication {
-            actor: self.handle.actor,
-            operation: self.operation,
-            child,
-            deferred,
-            response,
-        })?;
-        receiver.await.map_err(|_| WriterFenceError::AcknowledgementDropped)?
+        let admission = if self.deferred || deferred {
+            HeldAdmission::Shared
+        } else {
+            HeldAdmission::Exclusive
+        };
+        self.handle.send_held(
+            WriterFenceCommand::FinishPublication {
+                actor: self.handle.actor,
+                operation: self.operation,
+                child,
+                deferred,
+                response,
+            },
+            admission,
+        )?;
+        self.handle.acknowledge(receiver).await?
     }
 
     /// Exact parent reserved by this session.
@@ -621,16 +808,21 @@ impl<T: PayloadTypes> AbortableRelease<T> {
     /// Abort before any local durable release effect starts.
     pub async fn abort(self) -> Result<(), WriterFenceError> {
         let (response, receiver) = oneshot::channel();
-        self.handle
-            .send(WriterFenceCommand::AbortRelease { capability: self.receipt, response })?;
-        receiver.await.map_err(|_| WriterFenceError::AcknowledgementDropped)?
+        self.handle.send_held(
+            WriterFenceCommand::AbortRelease { capability: self.receipt, response },
+            HeldAdmission::Exclusive,
+        )?;
+        self.handle.acknowledge(receiver).await?
     }
 
     /// Irreversibly arm the operation before the first local durable release write.
     pub async fn arm_commit(self) -> Result<ArmedRelease<T>, WriterFenceError> {
         let (response, receiver) = oneshot::channel();
-        self.handle.send(WriterFenceCommand::ArmRelease { capability: self.receipt, response })?;
-        receiver.await.map_err(|_| WriterFenceError::AcknowledgementDropped)??;
+        self.handle.send_held(
+            WriterFenceCommand::ArmRelease { capability: self.receipt, response },
+            HeldAdmission::Exclusive,
+        )?;
+        self.handle.acknowledge(receiver).await??;
         Ok(ArmedRelease { handle: self.handle, receipt: self.receipt })
     }
 
@@ -651,12 +843,11 @@ impl<T: PayloadTypes> ArmedRelease<T> {
     /// Complete after the exact local release record is durable.
     pub async fn complete(self, committed: ReleaseFenceReceipt) -> Result<(), WriterFenceError> {
         let (response, receiver) = oneshot::channel();
-        self.handle.send(WriterFenceCommand::CompleteRelease {
-            capability: self.receipt,
-            committed,
-            response,
-        })?;
-        receiver.await.map_err(|_| WriterFenceError::AcknowledgementDropped)?
+        self.handle.send_held(
+            WriterFenceCommand::CompleteRelease { capability: self.receipt, committed, response },
+            HeldAdmission::Exclusive,
+        )?;
+        self.handle.acknowledge(receiver).await?
     }
 
     /// Exact release binding carried by this capability.
@@ -672,12 +863,11 @@ impl<T: PayloadTypes> ArmedRelease<T> {
     /// Resolve an armed release after the node durably commits an irrevocable tombstone.
     pub async fn abandon(self, abandoned: ReleaseFenceReceipt) -> Result<(), WriterFenceError> {
         let (response, receiver) = oneshot::channel();
-        self.handle.send(WriterFenceCommand::AbandonRelease {
-            capability: self.receipt,
-            abandoned,
-            response,
-        })?;
-        receiver.await.map_err(|_| WriterFenceError::AcknowledgementDropped)?
+        self.handle.send_held(
+            WriterFenceCommand::AbandonRelease { capability: self.receipt, abandoned, response },
+            HeldAdmission::Exclusive,
+        )?;
+        self.handle.acknowledge(receiver).await?
     }
 }
 
@@ -1203,9 +1393,9 @@ pub enum WriterFenceStartup {
 pub enum ReleaseRecoveryPhase {
     /// The writer fence was acquired, but the durable effect was not armed.
     Intent,
-    /// The durable effect was armed and cannot be treated as abortable.
+    /// The running actor has armed the release and requires a terminal outcome.
     Armed,
-    /// Abort was durably resolved before the persistence barrier acknowledgement.
+    /// The release was durably resolved without a local release effect.
     ResolvedAbort,
     /// Commit was durably resolved before the persistence barrier acknowledgement.
     ResolvedCommit,
@@ -1242,6 +1432,9 @@ impl ReleaseRecoveryQuery {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalReleaseRecovery {
     /// No durable release record or committed outbox entry exists for the query.
+    ///
+    /// Valid even after arming when the node publishes release effects only after their
+    /// local records are durable.
     Absent,
     /// One durable committed release record contains these encoded receipt bytes.
     Committed(Vec<u8>),
@@ -1257,6 +1450,9 @@ pub trait ReleaseRecoverySource {
     type Error: std::fmt::Display;
 
     /// Inspect the local store for exactly one prior Reth release query.
+    ///
+    /// Return [`LocalReleaseRecovery::Absent`] only if the node's durability protocol
+    /// ensures that a release effect cannot have been published without a durable record.
     fn inspect(&mut self, query: ReleaseRecoveryQuery)
         -> Result<LocalReleaseRecovery, Self::Error>;
 }
@@ -1288,6 +1484,9 @@ impl PendingReleaseRecovery {
     }
 
     /// Reconcile exact typed local evidence while retaining the journal owner lock.
+    ///
+    /// Verified absence resolves an intent or armed release without an exposed effect.
+    /// Present evidence must carry the exact prior receipt.
     pub fn reconcile<S: ReleaseRecoverySource>(
         self,
         source: &mut S,
@@ -1296,38 +1495,32 @@ impl PendingReleaseRecovery {
         let observation = source
             .inspect(query)
             .map_err(|error| WriterFenceError::RecoveryEvidence { message: error.to_string() })?;
+        let resolved = self.resolve(observation)?;
+        self.journal.mark_clean_required(resolved)?;
+        Ok(WriterFenceBootstrap { journal: self.journal })
+    }
+
+    fn resolve(
+        &self,
+        observation: LocalReleaseRecovery,
+    ) -> Result<JournalRecord, WriterFenceError> {
         let exact = self.record.receipt();
-        let resolved = match (query.phase, observation) {
-            (ReleaseRecoveryPhase::Intent, LocalReleaseRecovery::Absent) => {
-                let resolved = JournalRecord { state: JournalState::ResolvedAbort, ..self.record };
-                self.journal.transition(self.record, resolved)?;
-                resolved
+        let state = match (self.record.state, observation) {
+            (
+                JournalState::Intent | JournalState::Armed | JournalState::ResolvedAbort,
+                LocalReleaseRecovery::Absent,
+            ) => JournalState::ResolvedAbort,
+            (
+                JournalState::Armed | JournalState::ResolvedCommit,
+                LocalReleaseRecovery::Committed(bytes),
+            ) if ReleaseFenceReceipt::decode(&bytes).is_ok_and(|receipt| receipt == exact) => {
+                JournalState::ResolvedCommit
             }
-            (ReleaseRecoveryPhase::Armed, LocalReleaseRecovery::Committed(bytes))
-                if ReleaseFenceReceipt::decode(&bytes).is_ok_and(|receipt| receipt == exact) =>
-            {
-                let resolved = JournalRecord { state: JournalState::ResolvedCommit, ..self.record };
-                self.journal.transition(self.record, resolved)?;
-                resolved
-            }
-            (ReleaseRecoveryPhase::Armed, LocalReleaseRecovery::Abandoned(bytes))
-                if ReleaseFenceReceipt::decode(&bytes).is_ok_and(|receipt| receipt == exact) =>
-            {
-                let resolved =
-                    JournalRecord { state: JournalState::ResolvedAbandon, ..self.record };
-                self.journal.transition(self.record, resolved)?;
-                resolved
-            }
-            (ReleaseRecoveryPhase::ResolvedAbort, LocalReleaseRecovery::Absent) => self.record,
-            (ReleaseRecoveryPhase::ResolvedCommit, LocalReleaseRecovery::Committed(bytes))
-                if ReleaseFenceReceipt::decode(&bytes).is_ok_and(|receipt| receipt == exact) =>
-            {
-                self.record
-            }
-            (ReleaseRecoveryPhase::ResolvedAbandon, LocalReleaseRecovery::Abandoned(bytes))
-                if ReleaseFenceReceipt::decode(&bytes).is_ok_and(|receipt| receipt == exact) =>
-            {
-                self.record
+            (
+                JournalState::Armed | JournalState::ResolvedAbandon,
+                LocalReleaseRecovery::Abandoned(bytes),
+            ) if ReleaseFenceReceipt::decode(&bytes).is_ok_and(|receipt| receipt == exact) => {
+                JournalState::ResolvedAbandon
             }
             (phase, observation) => {
                 return Err(WriterFenceError::RecoveryEvidence {
@@ -1337,8 +1530,11 @@ impl PendingReleaseRecovery {
                 })
             }
         };
-        self.journal.mark_clean_required(resolved)?;
-        Ok(WriterFenceBootstrap { journal: self.journal })
+        let resolved = JournalRecord { state, ..self.record };
+        if resolved != self.record {
+            self.journal.transition(self.record, resolved)?;
+        }
+        Ok(resolved)
     }
 }
 
@@ -2278,6 +2474,12 @@ pub(crate) fn production_writer_fence(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reth_ethereum_engine_primitives::EthEngineTypes;
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
 
     fn binding(head: BlockNumHash, release: u8, plan: u8) -> ReleaseBinding {
         ReleaseBinding::new(head, B256::repeat_byte(release), B256::repeat_byte(plan)).unwrap()
@@ -2322,6 +2524,174 @@ mod tests {
             WriterFenceStartup::Pending(recovery) => recovery,
             WriterFenceStartup::Ready(_) => panic!("unresolved journal must require recovery"),
         }
+    }
+
+    fn publication_session(
+        handle: WriterFenceHandle<EthEngineTypes>,
+        deferred: bool,
+    ) -> PublicationSession<EthEngineTypes> {
+        let parent = BlockNumHash::new(1, B256::repeat_byte(0x11));
+        let child = BlockNumHash::new(2, B256::repeat_byte(0x22));
+        let forkchoice = ForkchoiceState {
+            head_block_hash: child.hash,
+            safe_block_hash: child.hash,
+            finalized_block_hash: child.hash,
+        };
+        PublicationSession {
+            handle,
+            operation: 1,
+            parent,
+            child,
+            forkchoice,
+            forkchoice_admitted: false,
+            deferred,
+        }
+    }
+
+    fn assert_enqueued_before_cancellation(future: impl Future) {
+        assert!(pin!(future).poll(&mut Context::from_waker(Waker::noop())).is_pending());
+    }
+
+    fn publication_command_after_cancellation(
+        receivers: &WriterFenceReceivers<EthEngineTypes>,
+        future: impl Future,
+    ) -> WriterFenceCommand<EthEngineTypes> {
+        assert_enqueued_before_cancellation(future);
+        assert!(receivers.intake.is_full());
+        receivers.held.try_recv().unwrap().into_command()
+    }
+
+    #[test]
+    fn publication_commands_survive_cancellation_with_full_intake_without_a_runtime() {
+        let (handle, receivers) = WriterFenceHandle::channel(1);
+        let mut publication = publication_session(handle.clone(), true);
+        receivers.set_active_publication(Some(publication.operation));
+        for _ in 0..WriterFenceHandle::<EthEngineTypes>::CONTROL_CAPACITY {
+            assert_enqueued_before_cancellation(
+                handle.ensure_release_replay_ready(publication.parent()),
+            );
+        }
+        assert!(receivers.intake.is_full());
+
+        let tagged = publication_command_after_cancellation(
+            &receivers,
+            publication.forkchoice_updated(None),
+        );
+        assert_matches::assert_matches!(
+            tagged,
+            WriterFenceCommand::TaggedForkchoice { operation: 1, .. }
+        );
+        let defer =
+            publication_command_after_cancellation(&receivers, publication.defer_persistence());
+        assert_matches::assert_matches!(
+            defer,
+            WriterFenceCommand::DeferPublication { operation: 1, .. }
+        );
+        let flush =
+            publication_command_after_cancellation(&receivers, publication.flush_persistence());
+        assert_matches::assert_matches!(
+            flush,
+            WriterFenceCommand::FlushPublication { operation: 1, .. }
+        );
+        let finish_persisted =
+            publication_command_after_cancellation(&receivers, publication.finish_persisted());
+        assert_matches::assert_matches!(
+            finish_persisted,
+            WriterFenceCommand::FinishPublication { operation: 1, deferred: true, .. }
+        );
+
+        let publication = publication_session(handle, false);
+        let child = publication.child();
+        let finish = publication_command_after_cancellation(&receivers, publication.finish(child));
+        assert_matches::assert_matches!(
+            finish,
+            WriterFenceCommand::FinishPublication { operation: 1, deferred: false, .. }
+        );
+    }
+
+    #[test]
+    fn shared_publication_requests_preserve_the_exclusive_slot_and_fifo_order() {
+        let (handle, receivers) = WriterFenceHandle::channel(1);
+        let publication = publication_session(handle, false);
+        let shared_capacity = WriterFenceHandle::<EthEngineTypes>::SHARED_HELD_CAPACITY;
+        for _ in 0..shared_capacity {
+            assert_enqueued_before_cancellation(publication.flush_persistence());
+        }
+        assert_eq!(
+            pin!(publication.flush_persistence()).poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Err(WriterFenceError::QueueFull { capacity: shared_capacity }))
+        );
+        let child = publication.child();
+        assert_enqueued_before_cancellation(publication.finish(child));
+
+        for _ in 0..shared_capacity {
+            assert_matches::assert_matches!(
+                receivers.held.try_recv().unwrap().into_command(),
+                WriterFenceCommand::FlushPublication { operation: 1, .. }
+            );
+        }
+        assert_matches::assert_matches!(
+            receivers.held.try_recv().unwrap().into_command(),
+            WriterFenceCommand::FinishPublication { operation: 1, deferred: false, .. }
+        );
+    }
+
+    #[test]
+    fn active_publication_controls_survive_a_full_deferred_flush_queue() {
+        let (handle, receivers) = WriterFenceHandle::channel(1);
+        let older = publication_session(handle.clone(), true);
+        let mut active = publication_session(handle, true);
+        active.operation = 2;
+        receivers.set_active_publication(Some(active.operation));
+        let shared_capacity = WriterFenceHandle::<EthEngineTypes>::SHARED_HELD_CAPACITY;
+        for _ in 0..shared_capacity {
+            assert_enqueued_before_cancellation(older.flush_persistence());
+        }
+        assert_eq!(
+            pin!(older.flush_persistence()).poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Err(WriterFenceError::QueueFull { capacity: shared_capacity }))
+        );
+
+        assert_eq!(
+            pin!(older.defer_persistence()).poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Err(WriterFenceError::StaleCapability))
+        );
+        assert_enqueued_before_cancellation(active.forkchoice_updated(None));
+        assert_enqueued_before_cancellation(active.defer_persistence());
+        assert_eq!(
+            pin!(active.defer_persistence()).poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Err(WriterFenceError::Busy { phase: "publication-transition-pending" }))
+        );
+
+        for _ in 0..shared_capacity {
+            assert_matches::assert_matches!(
+                receivers.held.try_recv().unwrap().into_command(),
+                WriterFenceCommand::FlushPublication { operation: 1, .. }
+            );
+        }
+        assert_matches::assert_matches!(
+            receivers.held.try_recv().unwrap().into_command(),
+            WriterFenceCommand::TaggedForkchoice { operation: 2, .. }
+        );
+        assert_matches::assert_matches!(
+            receivers.held.try_recv().unwrap().into_command(),
+            WriterFenceCommand::DeferPublication { operation: 2, .. }
+        );
+    }
+
+    #[test]
+    fn full_shared_publication_queue_reports_actor_shutdown() {
+        let (handle, receivers) = WriterFenceHandle::channel(1);
+        let publication = publication_session(handle, true);
+        for _ in 0..WriterFenceHandle::<EthEngineTypes>::SHARED_HELD_CAPACITY {
+            assert_enqueued_before_cancellation(publication.flush_persistence());
+        }
+        drop(receivers);
+
+        assert_eq!(
+            pin!(publication.flush_persistence()).poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Err(WriterFenceError::EngineUnavailable))
+        );
     }
 
     #[test]
@@ -2446,7 +2816,7 @@ mod tests {
     }
 
     #[test]
-    fn armed_absence_and_wrong_receipt_remain_fenced() {
+    fn armed_conflicting_evidence_and_wrong_receipts_remain_fenced() {
         let path = journal_path("ambiguous-recovery");
         let head = BlockNumHash::new(61, B256::repeat_byte(0x62));
         let expected_binding = binding(head, 0x63, 0x64);
@@ -2459,22 +2829,126 @@ mod tests {
         state.arm_release(receipt).unwrap();
         drop(state);
 
-        let recovery = pending(path.clone());
-        let mut absent = FixedRecovery(Ok(LocalReleaseRecovery::Absent));
-        assert_matches::assert_matches!(
-            recovery.reconcile(&mut absent),
-            Err(WriterFenceError::RecoveryEvidence { .. })
-        );
+        let wrong = ReleaseFenceReceipt { binding: binding(head, 0x63, 0x65), ..receipt };
+        for observation in [
+            LocalReleaseRecovery::Conflicting,
+            LocalReleaseRecovery::Committed(wrong.encode().to_vec()),
+            LocalReleaseRecovery::Abandoned(wrong.encode().to_vec()),
+        ] {
+            let recovery = pending(path.clone());
+            assert_matches::assert_matches!(
+                recovery.reconcile(&mut FixedRecovery(Ok(observation))),
+                Err(WriterFenceError::RecoveryEvidence { .. })
+            );
+        }
+        assert_eq!(pending(path.clone()).query().phase(), ReleaseRecoveryPhase::Armed);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn armed_absence_reconciles_to_clean() {
+        let path = journal_path("armed-absent");
+        let receipt = arm_recovery_journal(&path);
 
         let recovery = pending(path.clone());
-        let wrong = ReleaseFenceReceipt { binding: binding(head, 0x63, 0x65), ..receipt };
-        let mut mismatched =
-            FixedRecovery(Ok(LocalReleaseRecovery::Committed(wrong.encode().to_vec())));
+        assert_eq!(recovery.query().phase(), ReleaseRecoveryPhase::Armed);
+        assert_eq!(recovery.query().record_key(), receipt.record_key());
+        let mut absent = FixedRecovery(Ok(LocalReleaseRecovery::Absent));
+        let bootstrap = recovery.reconcile(&mut absent).unwrap();
+        bootstrap.recheck_clean().unwrap();
+        drop(bootstrap);
+        drop(WriterFenceBootstrap::acquire(path.clone()).unwrap());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn armed_absence_reconciliation_resumes_after_durable_resolution() {
+        let path = journal_path("armed-absent-crash");
+        let receipt = arm_recovery_journal(&path);
+        let recovery = pending(path.clone());
+        let resolved = recovery.resolve(LocalReleaseRecovery::Absent).unwrap();
+        assert_eq!(resolved.state, JournalState::ResolvedAbort);
+        assert_eq!(recovery.journal.load().unwrap(), Some(resolved));
+        // Simulate process exit before the separate Clean transition.
+        drop(recovery);
+
         assert_matches::assert_matches!(
-            recovery.reconcile(&mut mismatched),
-            Err(WriterFenceError::RecoveryEvidence { .. })
+            WriterFenceBootstrap::acquire(path.clone()),
+            Err(WriterFenceError::Journal { .. })
         );
-        assert_eq!(pending(path.clone()).query().phase(), ReleaseRecoveryPhase::Armed);
+        let recovery = pending(path.clone());
+        assert_eq!(recovery.query().phase(), ReleaseRecoveryPhase::ResolvedAbort);
+        assert_eq!(recovery.query().record_key(), receipt.record_key());
+        let mut absent = FixedRecovery(Ok(LocalReleaseRecovery::Absent));
+        drop(recovery.reconcile(&mut absent).unwrap());
+        drop(WriterFenceBootstrap::acquire(path.clone()).unwrap());
+        cleanup(&path);
+    }
+
+    fn arm_recovery_journal(path: &Path) -> ReleaseFenceReceipt {
+        let head = BlockNumHash::new(65, B256::repeat_byte(0x66));
+        let binding = binding(head, 0x67, 0x68);
+        let mut state = WriterFenceState::from_bootstrap(ready(path.to_path_buf()));
+        let actor = state.actor();
+        state.open_qualified(actor).unwrap();
+        let operation = state.begin_release_draining(actor, binding, head).unwrap();
+        let receipt = state.grant_release(operation, binding).unwrap();
+        state.arm_release(receipt).unwrap();
+        receipt
+    }
+
+    #[test]
+    fn resolved_commit_and_abandon_require_their_receipts_on_restart() {
+        for (name, phase) in [
+            ("missing-committed", ReleaseRecoveryPhase::ResolvedCommit),
+            ("missing-abandoned", ReleaseRecoveryPhase::ResolvedAbandon),
+        ] {
+            let path = journal_path(name);
+            let receipt = arm_recovery_journal(&path).encode().to_vec();
+            let evidence = if phase == ReleaseRecoveryPhase::ResolvedCommit {
+                LocalReleaseRecovery::Committed(receipt)
+            } else {
+                LocalReleaseRecovery::Abandoned(receipt)
+            };
+            let recovery = pending(path.clone());
+            recovery.resolve(evidence).unwrap();
+            drop(recovery);
+
+            let recovery = pending(path.clone());
+            assert_eq!(recovery.query().phase(), phase);
+            let mut absent = FixedRecovery(Ok(LocalReleaseRecovery::Absent));
+            assert_matches::assert_matches!(
+                recovery.reconcile(&mut absent),
+                Err(WriterFenceError::RecoveryEvidence { .. })
+            );
+            assert_eq!(pending(path.clone()).query().phase(), phase);
+            cleanup(&path);
+        }
+    }
+
+    #[test]
+    fn resolved_abort_refuses_committed_and_abandoned_receipts() {
+        let path = journal_path("resolved-abort-with-evidence");
+        let receipt = arm_recovery_journal(&path).encode().to_vec();
+        let recovery = pending(path.clone());
+        assert_eq!(
+            recovery.resolve(LocalReleaseRecovery::Absent).unwrap().state,
+            JournalState::ResolvedAbort
+        );
+        drop(recovery);
+
+        for evidence in [
+            LocalReleaseRecovery::Committed(receipt.clone()),
+            LocalReleaseRecovery::Abandoned(receipt),
+        ] {
+            let recovery = pending(path.clone());
+            assert_eq!(recovery.query().phase(), ReleaseRecoveryPhase::ResolvedAbort);
+            assert_matches::assert_matches!(
+                recovery.reconcile(&mut FixedRecovery(Ok(evidence))),
+                Err(WriterFenceError::RecoveryEvidence { .. })
+            );
+        }
+        assert_eq!(pending(path.clone()).query().phase(), ReleaseRecoveryPhase::ResolvedAbort);
         cleanup(&path);
     }
 

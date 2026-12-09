@@ -827,7 +827,8 @@ async fn direct_insert_real_provider_restart_classifies_exact_canonical_identity
     );
     let (outgoing, mut events) = unbounded_channel();
     let (persistence_tx, _persistence_rx) = std::sync::mpsc::channel();
-    let (writer_fence_tx, writer_fence_rx) = crossbeam_channel::bounded(32);
+    let writer_fence_state = WriterFenceState::ephemeral();
+    let (_, writer_fence_rx) = WriterFenceHandle::channel(writer_fence_state.actor());
     let canonical_head = canonical.recovered_block().num_hash();
     let mut tree = EngineApiTreeHandler::new(
         provider,
@@ -860,8 +861,7 @@ async fn direct_insert_real_provider_restart_classifies_exact_canonical_identity
         reth_tasks::Runtime::test(),
         false,
         Arc::new(std::sync::atomic::AtomicU64::new(canonical_head.number)),
-        WriterFenceState::ephemeral(),
-        writer_fence_tx,
+        writer_fence_state,
         writer_fence_rx,
     );
     let identity = direct_insert_identity(BlockNumHash::new(0, genesis.hash()), &canonical);
@@ -1152,10 +1152,9 @@ impl TestHarness {
 
         let (to_payload_service, payload_command_rx) = unbounded_channel();
         let payload_builder = PayloadBuilderHandle::new(to_payload_service);
-        let (writer_fence_tx, writer_fence_rx) = crossbeam_channel::bounded(32);
         let writer_fence_state = WriterFenceState::ephemeral();
-        let writer_fence =
-            WriterFenceHandle::new(writer_fence_tx.clone(), writer_fence_state.actor());
+        let (writer_fence, writer_fence_rx) =
+            WriterFenceHandle::channel(writer_fence_state.actor());
 
         let evm_config = MockEvmConfig::default();
         let engine_validator = BasicEngineValidator::new(
@@ -1190,7 +1189,6 @@ impl TestHarness {
             provider.cached_storage_settings().use_hashed_state(),
             Arc::new(std::sync::atomic::AtomicU64::new(0)),
             writer_fence_state,
-            writer_fence_tx.clone(),
             writer_fence_rx,
         );
 

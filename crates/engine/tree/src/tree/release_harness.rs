@@ -375,8 +375,7 @@ impl JoinedHarness {
         let clean_record = std::fs::read(&journal).unwrap();
         assert_eq!(clean_record.len(), 225);
         let journal_identity = B256::from_slice(&clean_record[161..193]);
-        let (control_tx, control_rx) = crossbeam_channel::bounded(32);
-        let fence = WriterFenceHandle::new(control_tx.clone(), writer_state.actor());
+        let (fence, control_rx) = WriterFenceHandle::channel(writer_state.actor());
         let (_finished_tx, finished_rx) = tokio::sync::watch::channel(FinishedExExHeight::NoExExs);
         let pruner = Pruner::new_with_factory(factory.clone(), vec![], 0, 0, None, finished_rx);
         let (metrics_tx, _metrics_rx) = unbounded_channel();
@@ -437,7 +436,6 @@ impl JoinedHarness {
             false,
             Arc::new(std::sync::atomic::AtomicU64::new(persisted_genesis.number)),
             writer_state,
-            control_tx,
             control_rx,
         );
         if let Some(child) = child {
@@ -488,8 +486,7 @@ impl JoinedHarness {
         let clean_record = std::fs::read(&journal).unwrap();
         assert_eq!(clean_record.len(), 225);
         let journal_identity = B256::from_slice(&clean_record[161..193]);
-        let (control_tx, control_rx) = crossbeam_channel::bounded(32);
-        let fence = WriterFenceHandle::new(control_tx.clone(), writer_state.actor());
+        let (fence, control_rx) = WriterFenceHandle::channel(writer_state.actor());
         let (_finished_tx, finished_rx) = tokio::sync::watch::channel(FinishedExExHeight::NoExExs);
         let pruner = Pruner::new_with_factory(factory.clone(), vec![], 0, 0, None, finished_rx);
         let (metrics_tx, _metrics_rx) = unbounded_channel();
@@ -542,7 +539,6 @@ impl JoinedHarness {
             false,
             Arc::new(std::sync::atomic::AtomicU64::new(expected.number)),
             writer_state,
-            control_tx,
             control_rx,
         );
         Self {
@@ -599,8 +595,7 @@ impl JoinedHarness {
         let clean_record = std::fs::read(&journal).unwrap();
         assert_eq!(clean_record.len(), 225);
         let journal_identity = B256::from_slice(&clean_record[161..193]);
-        let (control_tx, control_rx) = crossbeam_channel::bounded(32);
-        let fence = WriterFenceHandle::new(control_tx.clone(), writer_state.actor());
+        let (fence, control_rx) = WriterFenceHandle::channel(writer_state.actor());
         let (_finished_tx, finished_rx) = tokio::sync::watch::channel(FinishedExExHeight::NoExExs);
         let pruner = Pruner::new_with_factory(factory.clone(), vec![], 0, 0, None, finished_rx);
         let (metrics_tx, _metrics_rx) = unbounded_channel();
@@ -663,7 +658,6 @@ impl JoinedHarness {
             false,
             Arc::new(std::sync::atomic::AtomicU64::new(persisted_genesis.number)),
             writer_state,
-            control_tx,
             control_rx,
         );
         if let Some(child) = child {

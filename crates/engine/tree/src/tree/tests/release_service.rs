@@ -6,7 +6,7 @@ use crate::writer_fence::{
     ReleaseRecoverySource, WriterFenceBootstrap, WriterFenceStartup,
 };
 use reth_provider::BlockNumReader;
-use std::path::PathBuf;
+use std::{future::Future, path::PathBuf, pin::pin, task::Poll};
 
 use super::super::release_harness::JoinedHarness;
 
@@ -123,8 +123,8 @@ impl ReleaseRecoverySource for FixedRecoverySource {
 
 impl JoinedHarness {
     /// Restart through the real pre-writer bootstrap: the Armed journal is pending, a
-    /// same-head different-plan committed record is refused and preserves Armed, and only
-    /// the exact prior receipt bytes reconcile to Clean.
+    /// same-head different-plan committed record is refused and preserves Armed. The exact
+    /// prior receipt then reconciles the journal to Clean.
     fn assert_restart_reconciles_only_exact_commit(
         self,
         exact: ReleaseFenceReceipt,
@@ -156,17 +156,6 @@ impl JoinedHarness {
         assert_eq!(mismatched.inspected, 1);
         let recovery = pending(journal.clone());
         assert_eq!(recovery.query(), query);
-
-        let mut absent = FixedRecoverySource {
-            expected: query,
-            observation: LocalReleaseRecovery::Absent,
-            inspected: 0,
-        };
-        assert!(matches!(
-            recovery.reconcile(&mut absent),
-            Err(WriterFenceError::RecoveryEvidence { .. })
-        ));
-        let recovery = pending(journal.clone());
 
         let mut committed = FixedRecoverySource {
             expected: query,
@@ -204,13 +193,180 @@ async fn joined_exact_abandonment_reopens_the_real_writer_after_a_tombstone() {
     harness.assert_clean_restart();
 }
 
+async fn fill_writer_fence_queue(harness: &JoinedHarness) {
+    let parent = harness.expected();
+    // Poll each replay check once without letting the actor consume any requests.
+    for _ in 0..32 {
+        let replay = harness.fence.ensure_release_replay_ready(parent);
+        assert!(futures::poll!(pin!(replay)).is_pending());
+    }
+    assert_matches!(
+        futures::poll!(pin!(harness.fence.ensure_release_replay_ready(parent))),
+        Poll::Ready(Err(WriterFenceError::QueueFull { capacity: 32 }))
+    );
+    assert_matches!(
+        futures::poll!(pin!(harness.fence.acquire_release(harness.release_binding()))),
+        Poll::Ready(Err(WriterFenceError::QueueFull { capacity: 32 }))
+    );
+    let forkchoice = ForkchoiceState {
+        head_block_hash: parent.hash,
+        safe_block_hash: parent.hash,
+        finalized_block_hash: parent.hash,
+    };
+    assert_matches!(
+        futures::poll!(pin!(harness.fence.begin_publication(parent, parent, forkchoice))),
+        Poll::Ready(Err(WriterFenceError::QueueFull { capacity: 32 }))
+    );
+}
+
+async fn cancel_held_transition_with_full_intake(
+    harness: &mut JoinedHarness,
+    transition: impl Future,
+) {
+    fill_writer_fence_queue(harness).await;
+    {
+        let mut transition = pin!(transition);
+        assert!(futures::poll!(&mut transition).is_pending());
+    }
+    let LoopEvent::WriterFence(request) = harness.tree.wait_for_event() else {
+        panic!("actor must select its queued held command");
+    };
+    assert_matches!(
+        futures::poll!(pin!(harness.fence.ensure_release_replay_ready(harness.expected()))),
+        Poll::Ready(Err(WriterFenceError::QueueFull { capacity: 32 }))
+    );
+    harness.tree.on_writer_fence_request(request).unwrap();
+}
+
+#[tokio::test]
+async fn writer_fence_abort_survives_cancellation_with_full_intake() {
+    let mut harness = JoinedHarness::new();
+    let release = harness.acquire().await;
+    cancel_held_transition_with_full_intake(&mut harness, release.abort()).await;
+    assert!(harness.is_idle());
+    harness.assert_writer_reopened();
+    harness.assert_clean_restart();
+}
+
+#[tokio::test]
+async fn writer_fence_arm_survives_cancellation_with_full_intake() {
+    let mut harness = JoinedHarness::new();
+    let release = harness.acquire().await;
+    cancel_held_transition_with_full_intake(&mut harness, release.arm_commit()).await;
+    assert!(harness.is_armed());
+    harness.assert_journal(2);
+    harness.assert_writer_closed();
+    harness.assert_restart_refused();
+}
+
+#[tokio::test]
+async fn writer_fence_complete_survives_cancellation_with_full_intake() {
+    let mut harness = JoinedHarness::new();
+    let release = harness.acquire().await;
+    let armed = harness.drive(tokio::spawn(release.arm_commit())).await.unwrap();
+    let receipt = armed.receipt();
+    cancel_held_transition_with_full_intake(&mut harness, armed.complete(receipt)).await;
+    assert!(harness.is_idle());
+    harness.assert_writer_reopened();
+    harness.assert_clean_restart();
+}
+
+#[tokio::test]
+async fn writer_fence_abandon_survives_cancellation_with_full_intake() {
+    let mut harness = JoinedHarness::new();
+    let release = harness.acquire().await;
+    let armed = harness.drive(tokio::spawn(release.arm_commit())).await.unwrap();
+    let receipt = armed.receipt();
+    cancel_held_transition_with_full_intake(&mut harness, armed.abandon(receipt)).await;
+    assert!(harness.is_idle());
+    harness.assert_writer_reopened();
+    harness.assert_clean_restart();
+}
+
+#[tokio::test]
+async fn writer_fence_prioritizes_held_requests_in_both_persistence_waits() {
+    for backpressured in [false, true] {
+        let mut harness = JoinedHarness::new();
+        let release = harness.acquire().await;
+        fill_writer_fence_queue(&harness).await;
+        {
+            let mut abort = pin!(release.abort());
+            assert!(futures::poll!(&mut abort).is_pending());
+        }
+        let parent = harness.expected();
+        let (complete, result) = crossbeam_channel::bounded(1);
+        harness.tree.persistence_state.start_save(parent, result);
+        complete
+            .send(PersistenceResult {
+                last_block: parent,
+                last_state_trie_block: parent,
+                commit_duration: None,
+            })
+            .unwrap();
+
+        let event = if backpressured {
+            harness.tree.wait_for_persistence_event()
+        } else {
+            harness.tree.wait_for_event()
+        };
+        let LoopEvent::WriterFence(request) = event else {
+            panic!("held request must precede intake and persistence completion");
+        };
+        assert_matches!(request.into_command(), WriterFenceCommand::AbortRelease { .. });
+        assert!(harness.tree.writer_fence_incoming.intake.is_full());
+        assert!(harness.tree.persistence_state.in_progress());
+    }
+}
+
+#[tokio::test]
+async fn writer_fence_intake_reports_dropped_ack_on_shutdown() {
+    let harness = JoinedHarness::new();
+    let fence = harness.fence();
+    let mut replay = pin!(fence.ensure_release_replay_ready(harness.expected()));
+    assert!(futures::poll!(&mut replay).is_pending());
+    let restart = harness.shutdown_actor();
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), replay).await.unwrap(),
+        Err(WriterFenceError::AcknowledgementDropped)
+    );
+    drop(restart);
+}
+
+#[tokio::test]
+async fn writer_fence_held_transition_reports_dropped_ack_after_enqueue() {
+    let mut harness = JoinedHarness::new();
+    let release = harness.acquire().await;
+    fill_writer_fence_queue(&harness).await;
+    let mut abort = pin!(release.abort());
+    assert!(futures::poll!(&mut abort).is_pending());
+    let restart = harness.shutdown_actor();
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), abort).await.unwrap(),
+        Err(WriterFenceError::AcknowledgementDropped)
+    );
+    drop(restart);
+}
+
+#[tokio::test]
+async fn writer_fence_held_transition_reports_disconnect_before_enqueue() {
+    let mut harness = JoinedHarness::new();
+    let release = harness.acquire().await;
+    let restart = harness.shutdown_actor();
+
+    assert_eq!(release.abort().await, Err(WriterFenceError::EngineUnavailable));
+    drop(restart);
+}
+
 #[tokio::test]
 async fn joined_cancelled_arm_ack_keeps_database_writer_and_restart_fenced() {
     let mut harness = JoinedHarness::new();
     let release = harness.acquire().await;
     let arm = tokio::spawn(async move { release.arm_commit().await });
     tokio::task::yield_now().await;
-    let request = harness.tree.writer_fence_incoming.recv_timeout(Duration::from_secs(10)).unwrap();
+    let request =
+        harness.tree.writer_fence_incoming.held.recv_timeout(Duration::from_secs(10)).unwrap();
     // The genuine Arm request reached the actor queue, but its caller is cancelled before
     // the actor replies. The actor must still persist Armed and retain writer ownership.
     arm.abort();

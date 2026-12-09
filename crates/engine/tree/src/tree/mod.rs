@@ -10,7 +10,7 @@ use crate::{
     writer_fence::{
         production_writer_fence, ReleaseBinding, ReleaseFenceReceipt, WriterFenceBootstrap,
         WriterFenceCommand, WriterFenceError, WriterFenceHandle, WriterFencePhase,
-        WriterFenceRequest, WriterFenceState,
+        WriterFenceReceivers, WriterFenceRequest, WriterFenceState,
     },
 };
 use alloy_consensus::BlockHeader;
@@ -355,10 +355,8 @@ where
     incoming_tx: Sender<FromEngine<EngineApiRequest<T, N>, N::Block>>,
     /// Incoming engine API requests.
     incoming: Receiver<FromEngine<EngineApiRequest<T, N>, N::Block>>,
-    /// Bounded, prioritized control ingress for the actor-owned writer fence.
-    writer_fence_incoming: Receiver<WriterFenceRequest<T>>,
-    /// Keeps the private control ingress alive even if every public handle is dropped.
-    _writer_fence_liveness: Sender<WriterFenceRequest<T>>,
+    /// Bounded control ingress with a dedicated queue for held writer-fence transitions.
+    writer_fence_incoming: WriterFenceReceivers<T>,
     /// Outgoing events that are emitted to the handler.
     outgoing: UnboundedSender<EngineApiEvent<N>>,
     /// Channels to the persistence layer.
@@ -475,8 +473,7 @@ where
         use_hashed_state: bool,
         persisted_head_notifier: Arc<std::sync::atomic::AtomicU64>,
         writer_fence: WriterFenceState,
-        writer_fence_liveness: Sender<WriterFenceRequest<T>>,
-        writer_fence_incoming: Receiver<WriterFenceRequest<T>>,
+        writer_fence_incoming: WriterFenceReceivers<T>,
     ) -> Self {
         let (incoming_tx, incoming) = crossbeam_channel::unbounded();
 
@@ -506,7 +503,6 @@ where
             use_hashed_state,
             persisted_head_notifier,
             writer_fence,
-            _writer_fence_liveness: writer_fence_liveness,
             writer_fence_incoming,
             #[cfg(test)]
             test_canonical_provider_read_error: None,
@@ -563,7 +559,7 @@ where
         let writer_fence =
             production_writer_fence(writer_fence_bootstrap, require_tagged_forkchoice);
         let actor = writer_fence.actor();
-        let (writer_fence_tx, writer_fence_incoming) = crossbeam_channel::bounded(32);
+        let (writer_fence_handle, writer_fence_incoming) = WriterFenceHandle::channel(actor);
         let task = Self::new(
             provider,
             consensus,
@@ -581,16 +577,14 @@ where
             use_hashed_state,
             persisted_head_notifier,
             writer_fence,
-            writer_fence_tx.clone(),
             writer_fence_incoming,
         );
         let incoming = task.incoming_tx.clone();
-        let writer_fence = WriterFenceHandle::new(writer_fence_tx, actor);
         spawn_os_thread("engine", || {
             increase_thread_priority();
             task.run()
         });
-        (incoming, outgoing, writer_fence)
+        (incoming, outgoing, writer_fence_handle)
     }
 
     /// Returns a [`TreeOutcome`] indicating the forkchoice head is valid and canonical.
@@ -742,7 +736,14 @@ where
 
         if let Some((persistence_rx, start_time, _action)) = maybe_persistence {
             crossbeam_channel::select_biased! {
-                recv(self.writer_fence_incoming) -> request => match request {
+                recv(self.writer_fence_incoming.held) -> request => match request {
+                    Ok(request) => {
+                        self.persistence_state.rx = Some((persistence_rx, start_time, _action));
+                        LoopEvent::WriterFence(request)
+                    }
+                    Err(_) => LoopEvent::Disconnected,
+                },
+                recv(self.writer_fence_incoming.intake) -> request => match request {
                     Ok(request) => {
                         self.persistence_state.rx = Some((persistence_rx, start_time, _action));
                         LoopEvent::WriterFence(request)
@@ -761,17 +762,22 @@ where
 
     /// Blocks until the next event is ready.
     ///
-    /// Uses biased selection to prioritize persistence completion so in-memory state is updated and
-    /// further writes are unblocked.
+    /// Held writer-fence requests precede new requests. Persistence completion precedes
+    /// payload and engine messages so further writes can proceed.
     fn wait_for_event(&mut self) -> LoopEvent<T, N> {
         // Take ownership of persistence rx if present
         let maybe_persistence = self.persistence_state.rx.take();
 
         if let Some((persistence_rx, start_time, action)) = maybe_persistence {
-            // Biased select prioritizes persistence completion to update in memory state and
-            // unblock further writes
             crossbeam_channel::select_biased! {
-                recv(self.writer_fence_incoming) -> request => {
+                recv(self.writer_fence_incoming.held) -> request => {
+                    self.persistence_state.rx = Some((persistence_rx, start_time, action));
+                    match request {
+                        Ok(request) => LoopEvent::WriterFence(request),
+                        Err(_) => LoopEvent::Disconnected,
+                    }
+                },
+                recv(self.writer_fence_incoming.intake) -> request => {
                     self.persistence_state.rx = Some((persistence_rx, start_time, action));
                     match request {
                         Ok(request) => LoopEvent::WriterFence(request),
@@ -812,7 +818,11 @@ where
                 .deferred_save_deadline(self.persistence_state.last_persisted_block.number)
                 .map_or_else(crossbeam_channel::never, crossbeam_channel::at);
             crossbeam_channel::select_biased! {
-                recv(self.writer_fence_incoming) -> request => match request {
+                recv(self.writer_fence_incoming.held) -> request => match request {
+                    Ok(request) => LoopEvent::WriterFence(request),
+                    Err(_) => LoopEvent::Disconnected,
+                },
+                recv(self.writer_fence_incoming.intake) -> request => match request {
                     Ok(request) => LoopEvent::WriterFence(request),
                     Err(_) => LoopEvent::Disconnected,
                 },
@@ -2135,6 +2145,9 @@ where
                             .begin_publication(actor, parent, child, forkchoice, actual)
                     }
                 });
+                if let Ok(operation) = result {
+                    self.writer_fence_incoming.set_active_publication(Some(operation));
+                }
                 let _ = response.send(result);
             }
             WriterFenceCommand::TaggedForkchoice {
@@ -2180,7 +2193,11 @@ where
                 let _ = response.send(result);
             }
             WriterFenceCommand::DeferPublication { actor, operation, response } => {
-                let _ = response.send(self.writer_fence.defer_publication(actor, operation));
+                let result = self.writer_fence.defer_publication(actor, operation);
+                if result.is_ok() {
+                    self.writer_fence_incoming.set_active_publication(None);
+                }
+                let _ = response.send(result);
             }
             WriterFenceCommand::FlushPublication { actor, operation, response } => {
                 let result = self.writer_fence.flush_publication(actor, operation).and_then(|()| {
@@ -2207,6 +2224,9 @@ where
                     let actual = *self.state.tree_state.canonical_head();
                     self.writer_fence.finish_publication(actor, operation, child, actual)
                 };
+                if !deferred && result.is_ok() {
+                    self.writer_fence_incoming.set_active_publication(None);
+                }
                 let _ = response.send(result);
             }
             WriterFenceCommand::AcquireRelease { actor, binding, response } => {
