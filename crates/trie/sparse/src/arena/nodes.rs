@@ -2,7 +2,7 @@ use super::{
     branch_child_idx::{BranchChildIdx, BranchChildIter},
     ArenaSparseSubtrie, BranchChild, NodeArena,
 };
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 use alloy_primitives::{keccak256, B256};
 use alloy_trie::{BranchNodeCompact, TrieMask};
 use reth_trie_common::{BranchNodeMasks, Nibbles, ProofTrieNodeV2, RlpNode, TrieNodeV2};
@@ -162,7 +162,10 @@ pub(super) enum ArenaSparseNode {
         key: Nibbles,
     },
     /// A subtrie that can be taken for parallel processing.
-    Subtrie(Box<ArenaSparseSubtrie>),
+    ///
+    /// Clones of the trie share subtries until one of them writes to a subtrie, which then copies
+    /// it with [`Arc::make_mut`].
+    Subtrie(Arc<ArenaSparseSubtrie>),
     /// Placeholder for a subtrie that has been temporarily taken for parallel operations.
     TakenSubtrie,
     /// Tombstone for a vacated slot. [`NodeArena::remove`](super::NodeArena::remove) also puts
@@ -236,7 +239,7 @@ impl ArenaSparseNode {
 
     /// Returns a reference to the subtrie if this is a `Subtrie` node, or `None`.
     #[cfg(all(debug_assertions, not(feature = "fuzz")))]
-    pub(super) const fn as_subtrie(&self) -> Option<&ArenaSparseSubtrie> {
+    pub(super) fn as_subtrie(&self) -> Option<&ArenaSparseSubtrie> {
         match self {
             Self::Subtrie(s) => Some(s),
             _ => None,

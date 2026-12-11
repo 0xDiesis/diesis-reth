@@ -1,5 +1,5 @@
 use super::{ArenaSparseNode, ArenaSparseNodeBranch, ArenaSparseNodeState, ArenaSparseSubtrie};
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 use core::{fmt, mem, ops::Index as IndexOps};
 use reth_trie_common::{Nibbles, RlpNode};
 
@@ -139,16 +139,17 @@ impl NodeArena {
         self.occupied_mut(idx).state_mut()
     }
 
-    /// Returns the subtrie at an occupied slot, or `None` for another node type.
+    /// Returns the subtrie at an occupied slot for writing, copying it first if a clone of the
+    /// trie shares it, or `None` for another node type.
     pub(super) fn subtrie_mut(&mut self, idx: Index) -> Option<&mut ArenaSparseSubtrie> {
         match self.occupied_mut(idx) {
-            ArenaSparseNode::Subtrie(subtrie) => Some(subtrie),
+            ArenaSparseNode::Subtrie(subtrie) => Some(Arc::make_mut(subtrie)),
             _ => None,
         }
     }
 
     /// Replaces an attached subtrie with its temporary placeholder.
-    pub(super) fn take_subtrie(&mut self, idx: Index) -> Box<ArenaSparseSubtrie> {
+    pub(super) fn take_subtrie(&mut self, idx: Index) -> Arc<ArenaSparseSubtrie> {
         let ArenaSparseNode::Subtrie(subtrie) = self.replace(idx, ArenaSparseNode::TakenSubtrie)
         else {
             unreachable!("taken slot must hold a subtrie");

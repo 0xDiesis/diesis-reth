@@ -12,7 +12,7 @@ use crate::{
     estimated_hash_table_bytes, LeafLookup, LeafLookupError, LeafUpdate, SparseTrie,
     SparseTrieUpdates, TrieNodeEpoch,
 };
-use alloc::{borrow::Cow, boxed::Box, vec::Vec};
+use alloc::{borrow::Cow, boxed::Box, sync::Arc, vec::Vec};
 use alloy_primitives::{keccak256, map::B256Map, B256};
 use alloy_trie::{BranchNodeCompact, TrieMask};
 use core::{cmp::Reverse, mem};
@@ -221,7 +221,7 @@ struct ArenaSparseSubtrie {
 impl ArenaSparseSubtrie {
     /// Creates a new subtrie with a pre-allocated root slot containing
     /// [`ArenaSparseNode::EmptyRoot`]. The caller replaces this placeholder when wrapping a node.
-    fn new(record_updates: bool) -> Box<Self> {
+    fn new(record_updates: bool) -> Self {
         let mut arena = NodeArena::new();
         let root =
             arena.insert(ArenaSparseNode::EmptyRoot { state: ArenaSparseNodeState::Revealed });
@@ -229,7 +229,7 @@ impl ArenaSparseSubtrie {
             updates: record_updates.then(ArenaTrieUpdates::default),
             ..Default::default()
         };
-        Box::new(Self {
+        Self {
             arena,
             root,
             path: Nibbles::default(),
@@ -237,7 +237,7 @@ impl ArenaSparseSubtrie {
             required_proofs: Vec::new(),
             num_leaves: 0,
             num_dirty_leaves: 0,
-        })
+        }
     }
 
     fn estimated_memory_bytes(&self) -> usize {
@@ -720,7 +720,8 @@ pub struct ArenaParallelSparseTrie {
 
 impl ArenaParallelSparseTrie {
     /// Estimates bytes occupied by the trie, including allocated arena slots, leaf
-    /// values, boxed subtries and reusable traversal and update buffers.
+    /// values, subtries and reusable traversal and update buffers. A subtrie shared with a clone
+    /// of the trie counts in full for each trie.
     pub fn estimated_memory_bytes(&self) -> usize {
         size_of::<Self>() + self.upper_arena.allocated_bytes() + self.buffers.allocated_bytes()
     }
@@ -786,7 +787,7 @@ impl ArenaParallelSparseTrie {
         subtrie.num_dirty_leaves = dirty;
         #[cfg(all(debug_assertions, not(feature = "fuzz")))]
         subtrie.debug_assert_counters();
-        self.restore_taken_subtrie(child_idx, subtrie);
+        self.restore_taken_subtrie(child_idx, Arc::new(subtrie));
     }
 
     /// If the cursor head is a branch, wraps any revealed children that sit at
@@ -866,10 +867,15 @@ impl ArenaParallelSparseTrie {
     ///
     /// Panics if `node` is not a `Subtrie`.
     fn recycle_subtrie(&mut self, node: ArenaSparseNode) {
-        let ArenaSparseNode::Subtrie(mut subtrie) = node else {
+        let ArenaSparseNode::Subtrie(subtrie) = node else {
             unreachable!("recycle_subtrie called on non-Subtrie node")
         };
-        Self::merge_subtrie_updates(&mut self.buffers.updates, &mut subtrie.buffers.updates);
+        // A subtrie still shared with a clone of the trie keeps its updates for that clone.
+        let mut updates = match Arc::try_unwrap(subtrie) {
+            Ok(subtrie) => subtrie.buffers.updates,
+            Err(shared) => shared.buffers.updates.clone(),
+        };
+        Self::merge_subtrie_updates(&mut self.buffers.updates, &mut updates);
     }
 
     /// Removes a [`ArenaSparseNode::Subtrie`] from the upper arena at `idx` and recycles it.
@@ -883,7 +889,7 @@ impl ArenaParallelSparseTrie {
     /// The slot must still hold the [`ArenaSparseNode::TakenSubtrie`] placeholder: indices carry
     /// no generation, so a slot that was removed and handed out again would silently be
     /// overwritten.
-    fn restore_taken_subtrie(&mut self, idx: Index, subtrie: Box<ArenaSparseSubtrie>) {
+    fn restore_taken_subtrie(&mut self, idx: Index, subtrie: Arc<ArenaSparseSubtrie>) {
         debug_assert!(
             matches!(self.upper_arena[idx], ArenaSparseNode::TakenSubtrie),
             "taken subtrie slot {idx:?} was removed or reused before restoration",
@@ -987,7 +993,7 @@ impl ArenaParallelSparseTrie {
             // made the path shorter, the subtrie is no longer eligible — unwrap it.
             let child_idx = cursor.head().expect("cursor is non-empty").index;
             if let ArenaSparseNode::Subtrie(_) = &self.upper_arena[child_idx] {
-                let mut subtrie = self.upper_arena.take_subtrie(child_idx);
+                let mut subtrie = Arc::unwrap_or_clone(self.upper_arena.take_subtrie(child_idx));
                 Self::migrate_nodes(
                     &mut self.upper_arena,
                     &mut subtrie.arena,
@@ -2266,7 +2272,7 @@ impl SparseTrie for ArenaParallelSparseTrie {
         // Walk the upper trie, revealing upper nodes inline and collecting subtrie work.
         // Subtries with enough nodes to reveal are taken for parallel processing; the rest
         // are revealed inline.
-        let mut taken: Vec<(Index, Box<ArenaSparseSubtrie>, Vec<ProofTrieNodeV2>)> = Vec::new();
+        let mut taken: Vec<(Index, Arc<ArenaSparseSubtrie>, Vec<ProofTrieNodeV2>)> = Vec::new();
 
         while node_idx < nodes.len() {
             let find_result = cursor.seek(&mut self.upper_arena, &nodes[node_idx].path);
@@ -2341,14 +2347,14 @@ impl SparseTrie for ArenaParallelSparseTrie {
         // Reveal taken subtries, in parallel if more than one.
         if taken.len() == 1 {
             let (_, subtrie, node_vec) = &mut taken[0];
-            subtrie.reveal_nodes(node_vec, false)?;
+            Arc::make_mut(subtrie).reveal_nodes(node_vec, false)?;
         } else {
             let parent_span = tracing::Span::current();
             let results: Vec<SparseTrieResult<()>> = taken
                 .par_iter_mut()
                 .map(|(_, subtrie, node_vec)| {
                     let _guard = parent_span.enter();
-                    subtrie.reveal_nodes(node_vec, false)
+                    Arc::make_mut(subtrie).reveal_nodes(node_vec, false)
                 })
                 .collect();
 
@@ -2410,7 +2416,7 @@ impl SparseTrie for ArenaParallelSparseTrie {
 
         // Count total dirty leaves across all subtries to make one global parallelism decision.
         let mut total_dirty_leaves: u64 = 0;
-        let mut taken: Vec<(Index, Box<ArenaSparseSubtrie>)> = Vec::new();
+        let mut taken: Vec<(Index, Arc<ArenaSparseSubtrie>)> = Vec::new();
         // Walk backwards so swap-removal only moves a subtrie we've already checked.
         for pos in (0..self.upper_arena.subtrie_indices().len()).rev() {
             let idx = self.upper_arena.subtrie_indices()[pos];
@@ -2428,7 +2434,7 @@ impl SparseTrie for ArenaParallelSparseTrie {
             if taken.len() == 1 || total_dirty_leaves < self.parallelism_thresholds.min_dirty_leaves
             {
                 for (_, subtrie) in &mut taken {
-                    subtrie.update_cached_rlp(new_epoch);
+                    Arc::make_mut(subtrie).update_cached_rlp(new_epoch);
                 }
             } else {
                 let parent_span = tracing::Span::current();
@@ -2436,7 +2442,7 @@ impl SparseTrie for ArenaParallelSparseTrie {
                     .into_par_iter()
                     .map(|(idx, mut subtrie)| {
                         let _guard = parent_span.enter();
-                        subtrie.update_cached_rlp(new_epoch);
+                        Arc::make_mut(&mut subtrie).update_cached_rlp(new_epoch);
                         (idx, subtrie)
                     })
                     .collect();
@@ -2550,7 +2556,7 @@ impl SparseTrie for ArenaParallelSparseTrie {
         cursor.reset(&self.upper_arena, self.root, Nibbles::default());
 
         // Subtries taken for parallel pruning.
-        let mut taken: Vec<(Index, Box<ArenaSparseSubtrie>)> = Vec::new();
+        let mut taken: Vec<(Index, Arc<ArenaSparseSubtrie>)> = Vec::new();
 
         let mut pruned = 0;
 
@@ -2625,7 +2631,7 @@ impl SparseTrie for ArenaParallelSparseTrie {
             // Prune taken subtries, in parallel if more than one.
             if taken.len() == 1 {
                 let (_, ref mut subtrie) = taken[0];
-                pruned += subtrie.prune(prune_before);
+                pruned += Arc::make_mut(subtrie).prune(prune_before);
             } else {
                 let parent_span = tracing::Span::current();
                 pruned += taken
@@ -2639,7 +2645,7 @@ impl SparseTrie for ArenaParallelSparseTrie {
                         )
                         .entered();
 
-                        subtrie.prune(prune_before)
+                        Arc::make_mut(subtrie).prune(prune_before)
                     })
                     .sum::<usize>();
             }
@@ -2684,7 +2690,7 @@ impl SparseTrie for ArenaParallelSparseTrie {
         cursor.reset(&self.upper_arena, self.root, Nibbles::default());
 
         // Subtries taken for parallel processing: (arena_index, subtrie, update_range).
-        let mut taken: Vec<(Index, Box<ArenaSparseSubtrie>, core::ops::Range<usize>)> = Vec::new();
+        let mut taken: Vec<(Index, Arc<ArenaSparseSubtrie>, core::ops::Range<usize>)> = Vec::new();
 
         let mut update_idx = 0;
         while update_idx < sorted.len() {
@@ -2875,12 +2881,12 @@ impl SparseTrie for ArenaParallelSparseTrie {
         // Apply updates to taken subtries, in parallel if more than one.
         if taken.len() == 1 {
             let (_, ref mut subtrie, ref range) = taken[0];
-            subtrie.update_leaves(&sorted[range.clone()]);
+            Arc::make_mut(subtrie).update_leaves(&sorted[range.clone()]);
         } else {
             let parent_span = tracing::Span::current();
             taken.par_iter_mut().for_each(|(_, subtrie, range)| {
                 let _guard = parent_span.enter();
-                subtrie.update_leaves(&sorted[range.clone()]);
+                Arc::make_mut(subtrie).update_leaves(&sorted[range.clone()]);
             });
         }
 
@@ -2889,7 +2895,7 @@ impl SparseTrie for ArenaParallelSparseTrie {
         let taken_paths: Vec<Nibbles> = taken.iter().map(|(_, s, _)| s.path).collect();
         for (child_idx, mut subtrie, range) in taken {
             let subtrie_updates = &sorted[range];
-            for (target_idx, proof) in subtrie.required_proofs.drain(..) {
+            for (target_idx, proof) in Arc::make_mut(&mut subtrie).required_proofs.drain(..) {
                 proof_required_fn(proof.key, proof.parent);
                 let (key, _, ref update) = subtrie_updates[target_idx];
                 updates.insert(key, update.clone());
@@ -3080,6 +3086,138 @@ mod tests {
         trie.clear();
         trie.assert_estimated_memory_bytes();
         assert_eq!(trie.root(epoch(4)), EMPTY_ROOT_HASH);
+    }
+
+    /// Copy of `trie` that shares no subtrie with it, as every clone did before sharing.
+    fn unshared(trie: &ArenaParallelSparseTrie) -> ArenaParallelSparseTrie {
+        let mut copy = trie.clone();
+        for idx in copy.upper_arena.subtrie_indices().to_vec() {
+            copy.upper_arena.subtrie_mut(idx).expect("tracked slot must hold a subtrie");
+        }
+        copy
+    }
+
+    /// Subtrie allocations by subtrie path.
+    fn subtrie_ptrs(
+        trie: &ArenaParallelSparseTrie,
+    ) -> BTreeMap<Nibbles, *const ArenaSparseSubtrie> {
+        trie.upper_arena
+            .subtrie_indices()
+            .iter()
+            .map(|&idx| {
+                let ArenaSparseNode::Subtrie(subtrie) = &trie.upper_arena[idx] else {
+                    unreachable!("tracked slot must hold a subtrie");
+                };
+                (subtrie.path, Arc::as_ptr(subtrie))
+            })
+            .collect()
+    }
+
+    fn apply_leaf_updates(trie: &mut ArenaParallelSparseTrie, updates: &[(B256, Vec<u8>)]) {
+        let mut updates = updates
+            .iter()
+            .map(|(key, value)| (*key, LeafUpdate::Changed(value.clone())))
+            .collect::<B256Map<_>>();
+        trie.update_leaves(&mut updates, |key, _| panic!("unexpected proof for {key}")).unwrap();
+        assert!(updates.is_empty());
+    }
+
+    fn revealed_trie(keys: &[B256]) -> ArenaParallelSparseTrie {
+        let mut trie = ArenaParallelSparseTrie::default();
+        trie.set_root(TrieNodeV2::EmptyRoot, None, true).unwrap();
+        let leaves = keys.iter().map(|key| (*key, key[..8].to_vec())).collect::<Vec<_>>();
+        apply_leaf_updates(&mut trie, &leaves);
+        trie.root(epoch(1));
+        trie.take_updates();
+        trie
+    }
+
+    #[test]
+    fn cloned_trie_shares_untouched_subtries() {
+        let keys = (0..2_048_u64).map(|i| keccak256(i.to_be_bytes())).collect::<Vec<_>>();
+        let mut parent = revealed_trie(&keys);
+        let parent_root = parent.root(epoch(1));
+        let parent_ptrs = subtrie_ptrs(&parent);
+        assert!(parent_ptrs.len() > 200);
+
+        let mut child = parent.clone();
+        assert_eq!(subtrie_ptrs(&child), parent_ptrs);
+        let changed = &keys[..5];
+        apply_leaf_updates(
+            &mut child,
+            &changed.iter().map(|key| (*key, vec![0xff; 4])).collect::<Vec<_>>(),
+        );
+        assert_ne!(child.root(epoch(2)), parent_root);
+
+        // Only the subtries under a changed key's two-nibble prefix were copied.
+        let touched = changed
+            .iter()
+            .map(|key| Nibbles::unpack(key).slice(..UPPER_TRIE_MAX_DEPTH))
+            .collect::<std::collections::BTreeSet<_>>();
+        let child_ptrs = subtrie_ptrs(&child);
+        for (path, ptr) in &parent_ptrs {
+            assert_eq!(child_ptrs[path] == *ptr, !touched.contains(path), "subtrie {path:?}");
+        }
+        assert_eq!(parent.root(epoch(2)), parent_root);
+        assert_eq!(subtrie_ptrs(&parent), parent_ptrs);
+    }
+
+    #[test]
+    fn shared_subtries_match_deep_clones_across_blocks() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(11);
+        let mut keys = (0..1_024_u64).map(|i| keccak256(i.to_be_bytes())).collect::<Vec<_>>();
+        let mut parent = revealed_trie(&keys);
+        for block in 0..24_u64 {
+            let parent_root = parent.root(epoch(block + 1));
+            let mut shared = parent.clone();
+            let mut reference = unshared(&parent);
+            let mut updates = Vec::new();
+            for _ in 0..rng.random_range(1..40) {
+                match rng.random_range(0..4) {
+                    0 => {
+                        let key = B256::from(rng.random::<[u8; 32]>());
+                        keys.push(key);
+                        updates.push((key, vec![rng.random(); rng.random_range(1..40)]));
+                    }
+                    1 if keys.len() > 1 => {
+                        let key = keys.swap_remove(rng.random_range(0..keys.len()));
+                        updates.push((key, Vec::new()));
+                    }
+                    _ => {
+                        let key = keys[rng.random_range(0..keys.len())];
+                        updates.push((key, vec![rng.random(); rng.random_range(1..40)]));
+                    }
+                }
+            }
+            updates.sort_by_key(|(key, _)| *key);
+            updates.dedup_by_key(|(key, _)| *key);
+            keys.retain(|key| {
+                updates.iter().all(|(updated, value)| updated != key || !value.is_empty())
+            });
+
+            apply_leaf_updates(&mut shared, &updates);
+            apply_leaf_updates(&mut reference, &updates);
+            let child_epoch = epoch(block + 2);
+            assert_eq!(shared.root(child_epoch), reference.root(child_epoch), "block {block}");
+            assert_eq!(shared.take_updates(), reference.take_updates(), "block {block}");
+            for key in &keys {
+                let path = Nibbles::unpack(key);
+                assert_eq!(shared.get_leaf_value(&path), reference.get_leaf_value(&path));
+            }
+
+            // Writing to the parent afterwards leaves the child untouched, and vice versa.
+            if block % 3 == 0 {
+                let mut sibling = parent.clone();
+                apply_leaf_updates(&mut parent, &[(keys[0], vec![0xee; 3])]);
+                assert_ne!(parent.root(child_epoch), parent_root);
+                assert_eq!(shared.root(child_epoch), reference.root(child_epoch));
+                assert_eq!(sibling.root(child_epoch), parent_root);
+            } else {
+                assert_eq!(parent.root(child_epoch), parent_root);
+            }
+            // Dropping the parent leaves the child the only owner of what they shared.
+            parent = shared;
+        }
     }
 
     #[test]
