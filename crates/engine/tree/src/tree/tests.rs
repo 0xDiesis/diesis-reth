@@ -336,6 +336,10 @@ async fn disconnected_inflight_persistence_faults_release_and_refuses_canonical_
     let (completion, disconnected) = crossbeam_channel::bounded(1);
     drop(completion);
     harness.tree.persistence_state.start_save(head, disconnected);
+    let persisted = tokio::spawn({
+        let handle = harness.writer_fence.clone();
+        async move { handle.wait_persisted(head.number + 1).await }
+    });
 
     let acquire = tokio::spawn({
         let handle = harness.writer_fence.clone();
@@ -346,6 +350,9 @@ async fn disconnected_inflight_persistence_faults_release_and_refuses_canonical_
         Err(WriterFenceError::Persistence { .. })
     );
     assert_matches!(harness.tree.writer_fence.phase(), WriterFencePhase::Faulted);
+    // The actor is still running, so waiters must learn about the fault from the watch.
+    let woken = tokio::time::timeout(Duration::from_secs(10), persisted).await;
+    assert_eq!(woken.expect("fault wakes waiters").unwrap(), Err(WriterFenceError::Faulted));
 
     let child = harness.block_builder.get_executed_block_with_number(head.number + 1, head.hash);
     let (insert, response) =
@@ -5105,6 +5112,47 @@ fn test_forkchoice_rejects_stale_persisted_prefix_hash() {
 
     let state = ForkchoiceState { safe_block_hash: new[0].recovered_block().hash(), ..state };
     assert!(test_harness.tree.is_consistent_forkchoice_state(state, Some(&update)).unwrap());
+}
+
+/// A save that finishes after its branch was reorged out must not advance the advertised frontier.
+#[test]
+fn persisted_frontier_is_published_only_for_canonical_blocks() {
+    let mut harness = TestHarness::new(MAINNET.clone());
+    let old: Vec<_> = harness.block_builder.get_executed_blocks(0..4).collect();
+    harness = harness.with_blocks(old.clone());
+    let ids: Vec<_> = old.iter().map(|block| block.recovered_block().num_hash()).collect();
+    let persisted = harness.writer_fence.subscribe_persisted();
+    let complete = |harness: &mut TestHarness, block| {
+        let result = PersistenceResult {
+            last_block: block,
+            last_state_trie_block: block,
+            commit_duration: None,
+        };
+        harness.tree.on_persistence_complete(result, Instant::now()).unwrap();
+    };
+
+    complete(&mut harness, ids[1]);
+    let canonical = persisted.borrow().frontier;
+    assert_eq!((canonical.blocks, canonical.state_trie), (ids[1], ids[1]));
+
+    // Replace blocks 2 and 3 while their save is in flight.
+    for block in harness.block_builder.create_fork(old[1].recovered_block(), 2) {
+        let block = ExecutedBlock::new(
+            Arc::new(block),
+            Arc::new(BlockExecutionOutput::default()),
+            SortedTrieData::default(),
+        );
+        harness.tree.state.tree_state.insert_executed(block.clone());
+        harness.tree.state.tree_state.set_canonical_head(block.recovered_block().num_hash());
+    }
+    complete(&mut harness, ids[3]);
+    assert_eq!(harness.tree.persistence_state.last_persisted_block, ids[3]);
+    assert_eq!(persisted.borrow().frontier, canonical);
+    let unwind = harness.action_rx.try_iter().find_map(|action| match action {
+        PersistenceAction::RemoveBlocksAbove(number, _) => Some(number),
+        _ => None,
+    });
+    assert_eq!(unwind, Some(ids[1].number));
 }
 
 /// Reorgs from a persisted chain to a sibling branch of `sibling_len` blocks without advancing

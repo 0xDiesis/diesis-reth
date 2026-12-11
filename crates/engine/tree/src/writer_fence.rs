@@ -15,6 +15,7 @@ use reth_tasks::shutdown::{self, Shutdown, Signal};
 use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
 use std::{
     collections::VecDeque,
+    env::{self, VarError},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     marker::PhantomData,
@@ -26,6 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
+use tracing::warn;
 
 static NEXT_ACTOR_INCARNATION: AtomicU64 = AtomicU64::new(1);
 static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(1);
@@ -51,6 +53,10 @@ pub enum WriterFenceError {
     /// The exact engine actor is unavailable.
     #[error("engine writer-fence actor is unavailable")]
     EngineUnavailable,
+    /// The actor faulted on an ambiguous release or publication outcome. Ordinary persistence
+    /// stays closed until the engine restarts and recovers, so retrying cannot succeed.
+    #[error("canonical writer fence is faulted until restart recovery")]
+    Faulted,
     /// A bounded control ingress is full.
     #[error("engine writer-fence control queue is full (capacity {capacity})")]
     QueueFull {
@@ -416,7 +422,7 @@ pub(crate) struct WriterFenceReceivers<T: PayloadTypes> {
     pub(crate) intake: Receiver<WriterFenceRequest<T>>,
     pub(crate) held: Receiver<WriterFenceRequest<T>>,
     handle: WriterFenceHandle<T>,
-    persisted: watch::Sender<PersistedFrontier>,
+    persisted: watch::Sender<PersistedWatchState>,
     _shutdown: Signal,
 }
 
@@ -425,20 +431,36 @@ impl<T: PayloadTypes> WriterFenceReceivers<T> {
         *self.handle.held_slots.active_publication.lock() = operation;
     }
 
-    /// Publishes the actor's persisted frontiers after it has consumed a persistence result.
+    /// Publishes the actor's persisted frontiers after it has consumed a persistence result and
+    /// confirmed that the persisted blocks are canonical.
     ///
     /// Subscribers only learn when a completion may be accepted. Completion itself is still
     /// checked by the actor against its own persistence state and the canonical provider.
     pub(crate) fn publish_persisted(&self, blocks: BlockNumHash, state_trie: BlockNumHash) {
         let frontier = PersistedFrontier { blocks, state_trie };
         self.persisted.send_if_modified(|current| {
-            if *current == frontier {
+            if current.frontier == frontier {
                 return false
             }
-            *current = frontier;
+            current.frontier = frontier;
             true
         });
     }
+
+    /// Returns the watch sender that [`WriterFenceState`] uses to report a fault.
+    pub(crate) fn fault_watch(&self) -> watch::Sender<PersistedWatchState> {
+        self.persisted.clone()
+    }
+}
+
+/// Value published to [`WriterFenceHandle::subscribe_persisted`] subscribers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PersistedWatchState {
+    /// Latest persisted canonical frontiers.
+    pub frontier: PersistedFrontier,
+    /// Whether the writer fence has faulted. This is terminal for the actor: ordinary persistence
+    /// is closed, so the frontier must not be waited on any longer.
+    pub faulted: bool,
 }
 
 /// Persisted canonical frontiers observed by the engine actor.
@@ -483,7 +505,7 @@ pub struct WriterFenceHandle<T: PayloadTypes> {
     intake_sender: Sender<WriterFenceRequest<T>>,
     held_sender: Sender<WriterFenceRequest<T>>,
     held_slots: Arc<HeldSlots>,
-    persisted: watch::Receiver<PersistedFrontier>,
+    persisted: watch::Receiver<PersistedWatchState>,
     shutdown: Shutdown,
     actor: u64,
 }
@@ -511,7 +533,7 @@ impl<T: PayloadTypes> WriterFenceHandle<T> {
         let (intake_sender, intake) = crossbeam_channel::bounded(Self::CONTROL_CAPACITY);
         let (held_sender, held) = crossbeam_channel::bounded(Self::HELD_CAPACITY);
         let (signal, shutdown) = shutdown::signal();
-        let (persisted_sender, persisted) = watch::channel(PersistedFrontier::default());
+        let (persisted_sender, persisted) = watch::channel(PersistedWatchState::default());
         let handle = Self {
             intake_sender,
             held_sender,
@@ -725,21 +747,30 @@ impl<T: PayloadTypes> WriterFenceHandle<T> {
     /// Subscribes to the persisted frontiers the actor has consumed.
     ///
     /// The value changes after each persistence result the actor processes, including results
-    /// that only advance the state and trie frontier. It is a wakeup signal, not a capability.
-    pub fn subscribe_persisted(&self) -> watch::Receiver<PersistedFrontier> {
+    /// that only advance the state and trie frontier, and when the writer fence faults. It is a
+    /// wakeup signal, not a capability. After a canonical reorg it can keep reporting blocks of
+    /// the replaced branch until the actor has unwound them, so completion must still go through
+    /// the actor.
+    ///
+    /// Drop any value borrowed from the receiver before awaiting an actor command. A borrow holds
+    /// the watch's read lock, and the actor blocks on that lock when it publishes, so it would
+    /// never answer the command.
+    pub fn subscribe_persisted(&self) -> watch::Receiver<PersistedWatchState> {
         self.persisted.clone()
     }
 
     /// Waits until the actor has consumed persistence through `number` on both frontiers.
     ///
-    /// Returns the observed frontier, or [`WriterFenceError::EngineUnavailable`] once the actor
-    /// stops.
+    /// Returns the observed frontier, [`WriterFenceError::Faulted`] once the writer fence faults,
+    /// or [`WriterFenceError::EngineUnavailable`] once the actor stops. This does not request
+    /// persistence: the wait lasts until the actor persists `number` for another reason.
     pub async fn wait_persisted(&self, number: u64) -> Result<PersistedFrontier, WriterFenceError> {
         let mut persisted = self.persisted.clone();
         tokio::select! {
             biased;
-            result = persisted.wait_for(|frontier| frontier.covers(number)) => {
-                result.map(|frontier| *frontier).map_err(|_| WriterFenceError::EngineUnavailable)
+            result = persisted.wait_for(|state| state.faulted || state.frontier.covers(number)) => {
+                let state = *result.map_err(|_| WriterFenceError::EngineUnavailable)?;
+                if state.faulted { Err(WriterFenceError::Faulted) } else { Ok(state.frontier) }
             }
             () = self.shutdown.clone() => Err(WriterFenceError::EngineUnavailable),
         }
@@ -829,8 +860,20 @@ impl<T: PayloadTypes> PublicationSession<T> {
 
     /// Waits until the actor has consumed persistence of this child on both frontiers.
     ///
-    /// A following [`Self::finish_persisted`] still performs every completion check.
+    /// The actor only schedules this child's save once it has accepted
+    /// [`Self::defer_persistence`], so an earlier wait is refused with
+    /// [`WriterFenceError::InvalidTransition`] instead of never completing. A following
+    /// [`Self::finish_persisted`] still performs every completion check.
     pub async fn wait_persisted(&self) -> Result<PersistedFrontier, WriterFenceError> {
+        if self.handle.persisted.borrow().faulted {
+            return Err(WriterFenceError::Faulted)
+        }
+        // The actor keeps a publication active from its reservation until it accepts the
+        // deferral, so this holds even when the deferral acknowledgement was lost.
+        let active = *self.handle.held_slots.active_publication.lock();
+        if !self.deferred || active == Some(self.operation) {
+            return Err(WriterFenceError::InvalidTransition { phase: "persistence-not-deferred" })
+        }
         self.handle.wait_persisted(self.child.number).await
     }
 
@@ -1772,25 +1815,48 @@ struct PublicationBatch {
 }
 
 impl PublicationBatch {
-    fn from_env() -> Self {
-        // Unparseable values fall back to the defaults, like out-of-range values.
-        let setting = |key: &str| {
-            std::env::var(key).ok().and_then(|value| value.parse().ok()).unwrap_or(usize::MAX)
-        };
-        Self::from_settings(setting(PERSIST_BATCH_BLOCKS_KEY), setting(PERSIST_FLUSH_MS_KEY))
-    }
-
     const BLOCKS: std::ops::RangeInclusive<usize> = 1..=MAX_PERSIST_BATCH_BLOCKS;
     const FLUSH_MS: std::ops::RangeInclusive<usize> = 1..=MAX_PERSIST_FLUSH_MS;
 
-    /// Builds a batch policy, replacing out-of-range values with the defaults.
-    fn from_settings(blocks: usize, flush_ms: usize) -> Self {
-        let blocks =
-            if Self::BLOCKS.contains(&blocks) { blocks } else { DEFAULT_PERSIST_BATCH_BLOCKS };
-        let flush_ms =
-            if Self::FLUSH_MS.contains(&flush_ms) { flush_ms } else { DEFAULT_PERSIST_FLUSH_MS };
+    fn from_env() -> Self {
+        Self::from_values(env::var(PERSIST_BATCH_BLOCKS_KEY), env::var(PERSIST_FLUSH_MS_KEY))
+    }
+
+    fn from_values(blocks: Result<String, VarError>, flush_ms: Result<String, VarError>) -> Self {
+        let blocks = persistence_setting(
+            PERSIST_BATCH_BLOCKS_KEY,
+            blocks,
+            Self::BLOCKS,
+            DEFAULT_PERSIST_BATCH_BLOCKS,
+        );
+        let flush_ms = persistence_setting(
+            PERSIST_FLUSH_MS_KEY,
+            flush_ms,
+            Self::FLUSH_MS,
+            DEFAULT_PERSIST_FLUSH_MS,
+        );
         Self { blocks, delay: Duration::from_millis(flush_ms as u64) }
     }
+}
+
+/// Parses a persistence setting, ignoring surrounding whitespace like the Diesis node
+/// configuration does. A malformed, non-Unicode or out-of-range value logs a warning and uses the
+/// default.
+fn persistence_setting(
+    key: &str,
+    value: Result<String, VarError>,
+    range: std::ops::RangeInclusive<usize>,
+    default: usize,
+) -> usize {
+    let parsed = match &value {
+        Err(VarError::NotPresent) => return default,
+        Ok(value) => value.trim().parse().ok(),
+        Err(VarError::NotUnicode(_)) => None,
+    };
+    parsed.filter(|value| range.contains(value)).unwrap_or_else(|| {
+        warn!(target: "engine::tree", key, ?value, ?range, default, "Ignoring invalid persistence setting");
+        default
+    })
 }
 
 #[derive(Debug)]
@@ -1803,6 +1869,8 @@ pub(crate) struct WriterFenceState {
     deferred: VecDeque<DeferredPublication>,
     flush_through: u64,
     batch: PublicationBatch,
+    /// Reports a fault to persistence waiters. Unset until the actor owns its control channel.
+    fault_watch: Option<watch::Sender<PersistedWatchState>>,
     _not_sendable_capability: PhantomData<*mut ()>,
 }
 
@@ -1822,6 +1890,7 @@ impl WriterFenceState {
             deferred: VecDeque::new(),
             flush_through: 0,
             batch: PublicationBatch::from_env(),
+            fault_watch: None,
             _not_sendable_capability: PhantomData,
         }
     }
@@ -1838,6 +1907,14 @@ impl WriterFenceState {
         state.phase = WriterFencePhase::Idle;
         state.qualified_mode = false;
         state
+    }
+
+    /// Reports every later fault, and one that already happened, through `watch`.
+    pub(crate) fn report_faults_to(&mut self, watch: watch::Sender<PersistedWatchState>) {
+        self.fault_watch = Some(watch);
+        if matches!(self.phase, WriterFencePhase::Faulted) {
+            self.fault();
+        }
     }
 
     #[cfg(test)]
@@ -1990,7 +2067,7 @@ impl WriterFenceState {
     fn operation(&mut self) -> Result<u64, WriterFenceError> {
         let operation = self.next_operation;
         let Some(next_operation) = self.next_operation.checked_add(1) else {
-            self.phase = WriterFencePhase::Faulted;
+            self.fault();
             return Err(WriterFenceError::Busy { phase: "faulted" });
         };
         self.next_operation = next_operation;
@@ -2538,8 +2615,13 @@ impl WriterFenceState {
         }
     }
 
+    /// Closes canonical ingress until restart recovery and wakes every persistence waiter. This
+    /// is the only transition into [`WriterFencePhase::Faulted`].
     pub(crate) fn fault(&mut self) {
         self.phase = WriterFencePhase::Faulted;
+        if let Some(watch) = &self.fault_watch {
+            watch.send_if_modified(|state| !std::mem::replace(&mut state.faulted, true));
+        }
     }
 }
 
@@ -3237,17 +3319,23 @@ mod tests {
 
     #[test]
     fn publication_batch_accepts_full_deferred_queue_and_two_second_flush() {
-        let batch = PublicationBatch::from_settings(MAX_DEFERRED_PUBLICATIONS, 2_000);
-        assert_eq!(batch.blocks, 16);
-        assert_eq!(batch.delay, Duration::from_millis(2_000));
+        let parse = |blocks: &str, flush_ms: &str| {
+            let batch = PublicationBatch::from_values(Ok(blocks.into()), Ok(flush_ms.into()));
+            (batch.blocks, batch.delay.as_millis() as usize)
+        };
+        let defaults = (DEFAULT_PERSIST_BATCH_BLOCKS, DEFAULT_PERSIST_FLUSH_MS);
+        assert_eq!(parse("16", "2000"), (MAX_DEFERRED_PUBLICATIONS, 2_000));
+        assert_eq!(parse("1", "1"), (1, 1));
+        assert_eq!(parse(" 16", "\t2000\n"), (16, 2_000));
+        for (blocks, flush_ms) in [("0", "0"), ("17", "2001"), ("", " "), ("two", "-1")] {
+            assert_eq!(parse(blocks, flush_ms), defaults, "{blocks:?} {flush_ms:?}");
+        }
+        // Each setting falls back on its own.
+        assert_eq!(parse("17", "250"), (DEFAULT_PERSIST_BATCH_BLOCKS, 250));
 
-        let batch = PublicationBatch::from_settings(1, 1);
-        assert_eq!((batch.blocks, batch.delay), (1, Duration::from_millis(1)));
-
-        for (blocks, flush_ms) in [(0, 0), (17, 2_001), (usize::MAX, usize::MAX)] {
-            let batch = PublicationBatch::from_settings(blocks, flush_ms);
-            assert_eq!(batch.blocks, DEFAULT_PERSIST_BATCH_BLOCKS);
-            assert_eq!(batch.delay, Duration::from_millis(DEFAULT_PERSIST_FLUSH_MS as u64));
+        for error in [VarError::NotPresent, VarError::NotUnicode("16".into())] {
+            let batch = PublicationBatch::from_values(Err(error.clone()), Err(error));
+            assert_eq!((batch.blocks, batch.delay.as_millis() as usize), defaults);
         }
     }
 
@@ -3292,6 +3380,68 @@ mod tests {
         subscription.borrow_and_update();
         receivers.publish_persisted(block(2), block(2));
         assert!(!subscription.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn persisted_frontier_wait_ends_when_the_fence_faults() {
+        let mut state = WriterFenceState::ephemeral();
+        let (handle, receivers) = WriterFenceHandle::<EthEngineTypes>::channel(state.actor());
+        state.report_faults_to(receivers.fault_watch());
+        let publication = publication_session(handle.clone(), true);
+        let mut session_waiter = pin!(publication.wait_persisted());
+        let mut handle_waiter = pin!(handle.wait_persisted(5));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(session_waiter.as_mut().poll(&mut context).is_pending());
+        assert!(handle_waiter.as_mut().poll(&mut context).is_pending());
+
+        // The actor keeps its channels open after a fault.
+        state.fault();
+        assert_eq!(session_waiter.await, Err(WriterFenceError::Faulted));
+        assert_eq!(handle_waiter.await, Err(WriterFenceError::Faulted));
+
+        // A fault is terminal, even for a frontier that was already reached.
+        let block = BlockNumHash::new(9, B256::repeat_byte(9));
+        receivers.publish_persisted(block, block);
+        assert!(handle.subscribe_persisted().borrow().faulted);
+        assert_eq!(publication.wait_persisted().await, Err(WriterFenceError::Faulted));
+        assert_eq!(handle.wait_persisted(5).await, Err(WriterFenceError::Faulted));
+    }
+
+    #[tokio::test]
+    async fn operation_exhaustion_wakes_persistence_waiters() {
+        let mut state = WriterFenceState::ephemeral();
+        let (handle, receivers) = WriterFenceHandle::<EthEngineTypes>::channel(state.actor());
+        state.report_faults_to(receivers.fault_watch());
+        state.next_operation = u64::MAX;
+        assert_eq!(
+            state.reserve_backfill(state.actor()),
+            Err(WriterFenceError::Busy { phase: "faulted" })
+        );
+        assert_eq!(handle.wait_persisted(5).await, Err(WriterFenceError::Faulted));
+    }
+
+    #[tokio::test]
+    async fn session_wait_is_refused_until_the_actor_accepts_deferral() {
+        let (handle, receivers) = WriterFenceHandle::<EthEngineTypes>::channel(1);
+        let refused =
+            Err(WriterFenceError::InvalidTransition { phase: "persistence-not-deferred" });
+        let block = BlockNumHash::new(2, B256::repeat_byte(0x22));
+        receivers.publish_persisted(block, block);
+
+        let publication = publication_session(handle.clone(), true);
+        receivers.set_active_publication(Some(publication.operation));
+        assert_eq!(publication.wait_persisted().await, refused);
+
+        // The actor clears the active publication when it accepts the deferral, and may then
+        // reserve a successor.
+        receivers.set_active_publication(None);
+        assert!(publication.wait_persisted().await.is_ok());
+        receivers.set_active_publication(Some(publication.operation + 1));
+        assert!(publication.wait_persisted().await.is_ok());
+
+        // A publication reserved without deferral never completes through persistence.
+        let ordinary = publication_session(handle, false);
+        assert_eq!(ordinary.wait_persisted().await, refused);
     }
 
     #[tokio::test]

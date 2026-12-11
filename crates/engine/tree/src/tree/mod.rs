@@ -472,7 +472,7 @@ where
         runtime: reth_tasks::Runtime,
         use_hashed_state: bool,
         persisted_head_notifier: Arc<std::sync::atomic::AtomicU64>,
-        writer_fence: WriterFenceState,
+        mut writer_fence: WriterFenceState,
         writer_fence_incoming: WriterFenceReceivers<T>,
     ) -> Self {
         let (incoming_tx, incoming) = crossbeam_channel::unbounded();
@@ -482,6 +482,7 @@ where
             persistence_state.last_persisted_block,
             persistence_state.last_state_trie_persisted_block,
         );
+        writer_fence.report_faults_to(writer_fence_incoming.fault_watch());
 
         Self {
             provider,
@@ -1821,7 +1822,6 @@ where
 
         debug!(target: "engine::tree", ?last_block, ?last_state_trie_block, elapsed=?start_time.elapsed(), "Finished persisting, calling finish");
         self.persistence_state.finish(last_block, last_state_trie_block);
-        self.writer_fence_incoming.publish_persisted(last_block, last_state_trie_block);
 
         let last_block_number = last_block.number;
 
@@ -3201,6 +3201,11 @@ where
             return Ok(())
         }
 
+        // Only advertise a frontier once its blocks are known to be canonical.
+        self.writer_fence_incoming.publish_persisted(
+            self.persistence_state.last_persisted_block,
+            in_memory_persisted_block,
+        );
         self.persisted_head_notifier.store(in_memory_persisted_block.number, Ordering::Release);
         let finalized = self.state.forkchoice_state_tracker.last_valid_finalized();
         // Trim the canonical in-memory state first: state providers build their overlays from the
