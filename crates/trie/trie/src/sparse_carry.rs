@@ -23,6 +23,10 @@ use std::{
 const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PROOF_ROUNDS: usize = 32;
 const MAX_RETAINED_PARENTS: usize = 8;
+/// Most storage slots handled by one batch of storage tries, and most targets in one storage proof
+/// request. Update maps, proof targets and decoded proofs are not part of the byte budget, so this
+/// keeps them from growing with the block. It leaves typical blocks in a single batch.
+const MAX_STORAGE_BATCH_SLOTS: usize = 4_096;
 
 /// Retains recent authenticated sparse MPT states for a block producer or verifier.
 ///
@@ -183,6 +187,7 @@ impl SparseStateRootCarry {
             max_bytes: self.max_bytes,
             bytes: trie.state.estimated_memory_bytes(),
             parallel: self.parallel_storage,
+            max_batch_slots: MAX_STORAGE_BATCH_SLOTS,
             retained: &mut self.retained,
             stats: &mut self.stats,
         };
@@ -331,11 +336,12 @@ impl Default for BoundedTrie {
 
 /// Applies a child state to the trie.
 ///
-/// Dirty storage tries are detached and advanced together: each proof round issues one batched
-/// request for every trie that still has blinded paths. Leaf updates, proof reveals and hashing
-/// run per trie, across the rayon pool when the driver is parallel. Tries return to the state
-/// trie in address order, so the result does not depend on scheduling. Each storage trie must still
-/// reproduce its parent root before its updates are applied.
+/// Dirty storage tries are detached and advanced in batches of at most
+/// [`ProofDriver::max_batch_slots`] changed slots, or one larger trie: each proof round issues one
+/// request for the batch's tries that still have blinded paths. Leaf updates, proof reveals and
+/// hashing run per trie, across the rayon pool when the driver is parallel. Tries return to the
+/// state trie in address order, so the result does not depend on batching or scheduling. Each
+/// storage trie must still reproduce its parent root before its updates are applied.
 fn apply_child(
     trie: &mut SparseStateTrie,
     parent: StateIdentity,
@@ -361,6 +367,7 @@ fn apply_child(
     let mut account_updates = B256Map::default();
     let mut storage_tries = B256Map::default();
     let mut jobs = Vec::new();
+    let mut batch_slots = 0;
     for address in addresses {
         let old = trie
             .get_account_value(&address)
@@ -395,6 +402,21 @@ fn apply_child(
         };
         match post_state.storages.get(&address) {
             Some(storage) if !storage.is_empty() => {
+                let slots = storage.storage.len();
+                if !jobs.is_empty() && batch_slots + slots > driver.max_batch_slots {
+                    apply_storage_batch(
+                        trie,
+                        parent.number,
+                        epoch,
+                        post_state,
+                        driver,
+                        std::mem::take(&mut jobs),
+                        &mut account_updates,
+                        &mut storage_tries,
+                    )?;
+                    batch_slots = 0;
+                }
+                batch_slots += slots;
                 let mut storage_trie = trie.take_or_create_storage_trie(&address);
                 if storage_trie.is_blind() && old_root == EMPTY_ROOT_HASH {
                     storage_trie
@@ -412,6 +434,47 @@ fn apply_child(
         }
     }
 
+    apply_storage_batch(
+        trie,
+        parent.number,
+        epoch,
+        post_state,
+        driver,
+        jobs,
+        &mut account_updates,
+        &mut storage_tries,
+    )?;
+
+    let other_bytes = driver.bytes - trie.trie_mut().estimated_memory_bytes();
+    driver.apply(trie.trie_mut(), None, other_bytes, account_updates)?;
+    let root = trie.root(epoch).map_err(|_| CarryFallback::Proof)?;
+    let mut accounts =
+        trie.trie_mut().as_revealed_mut().ok_or(CarryFallback::Proof)?.take_updates();
+    accounts.updated_nodes.remove(&Nibbles::default());
+    accounts.removed_nodes.remove(&Nibbles::default());
+    Ok((
+        root,
+        TrieUpdates {
+            account_nodes: accounts.updated_nodes,
+            removed_nodes: accounts.removed_nodes,
+            storage_tries,
+        },
+    ))
+}
+
+/// Applies the storage changes of one batch of detached tries, returns the tries to the state trie
+/// and records the resulting account and storage updates.
+#[expect(clippy::too_many_arguments)]
+fn apply_storage_batch(
+    trie: &mut SparseStateTrie,
+    parent_number: u64,
+    epoch: TrieNodeEpoch,
+    post_state: &HashedPostState,
+    driver: &mut ProofDriver<'_>,
+    mut jobs: Vec<StorageJob>,
+    account_updates: &mut B256Map<LeafUpdate>,
+    storage_tries: &mut B256Map<StorageTrieUpdates>,
+) -> Result<(), CarryFallback> {
     // Detached tries are charged on top of the remaining state trie until they are reinserted.
     let other_bytes = trie.estimated_memory_bytes();
     driver.check_size(other_bytes + StorageJob::bytes(&jobs))?;
@@ -420,7 +483,7 @@ fn apply_child(
         job.pending = storage.storage.keys().map(|&slot| (slot, LeafUpdate::Touched)).collect();
     }
     driver.apply_storage(&mut jobs, other_bytes)?;
-    let parent_epoch = TrieNodeEpoch::new(parent.number);
+    let parent_epoch = TrieNodeEpoch::new(parent_number);
     for_each_job(&mut jobs, driver.parallel, |job| {
         // The detached trie must reproduce its authenticated parent root before any update.
         if job.trie.root(parent_epoch) == Some(job.old_root) {
@@ -464,23 +527,7 @@ fn apply_child(
         );
         trie.insert_storage_trie(job.address, job.trie);
     }
-    driver.check_size(trie.estimated_memory_bytes())?;
-
-    let other_bytes = driver.bytes - trie.trie_mut().estimated_memory_bytes();
-    driver.apply(trie.trie_mut(), None, other_bytes, account_updates)?;
-    let root = trie.root(epoch).map_err(|_| CarryFallback::Proof)?;
-    let mut accounts =
-        trie.trie_mut().as_revealed_mut().ok_or(CarryFallback::Proof)?.take_updates();
-    accounts.updated_nodes.remove(&Nibbles::default());
-    accounts.removed_nodes.remove(&Nibbles::default());
-    Ok((
-        root,
-        TrieUpdates {
-            account_nodes: accounts.updated_nodes,
-            removed_nodes: accounts.removed_nodes,
-            storage_tries,
-        },
-    ))
+    driver.check_size(trie.estimated_memory_bytes())
 }
 
 /// A storage trie detached from the state trie while its account's changes are applied.
@@ -679,6 +726,8 @@ struct ProofDriver<'a> {
     bytes: usize,
     /// Whether storage trie work fans out across the rayon pool.
     parallel: bool,
+    /// Most changed slots per storage batch and targets per storage proof request.
+    max_batch_slots: usize,
     retained: &'a mut VecDeque<RetainedTrie>,
     stats: &'a mut SparseStateRootCarryStats,
 }
@@ -756,9 +805,9 @@ impl ProofDriver<'_> {
 }
 
 impl ProofDriver<'_> {
-    /// Applies each job's pending leaf updates, batching every job's proof targets into one
-    /// request per round. Mirrors [`Self::apply`] per trie: a trie stops once an update pass needs
-    /// no proofs, and every trie shares the round limit.
+    /// Applies each job's pending leaf updates, batching the jobs' proof targets into requests of
+    /// at most `max_batch_slots` targets per round. Mirrors [`Self::apply`] per trie: a trie stops
+    /// once an update pass needs no proofs, and every trie shares the round limit.
     fn apply_storage(
         &mut self,
         jobs: &mut [StorageJob],
@@ -781,51 +830,77 @@ impl ProofDriver<'_> {
                             .and_modify(|current| *current = parent.min(*current))
                             .or_insert(parent);
                     })
-                    .map_err(|_| CarryFallback::Proof)
+                    .map_err(|_| CarryFallback::Proof)?;
+                job.active = !missing.is_empty();
+                Ok(())
             })?;
             self.check_size(other_bytes + StorageJob::bytes(jobs))?;
-            let mut storage_targets = B256Map::default();
-            for job in jobs.iter_mut().filter(|job| job.active) {
-                if job.missing.is_empty() {
-                    job.active = false;
-                    continue;
-                }
-                let mut targets: Vec<_> = job
-                    .missing
-                    .drain()
-                    .map(|(key, parent)| ProofV2Target::new(key).with_parent(parent))
-                    .collect();
-                targets.sort_unstable_by_key(|target| target.key());
-                storage_targets.insert(job.address, targets);
-            }
-            if storage_targets.is_empty() {
+            if jobs.iter().all(|job| !job.active) {
                 return Ok(());
             }
             if round == MAX_PROOF_ROUNDS {
                 return Err(CarryFallback::ProofRounds);
             }
-            self.stats.proof_requests += 1;
-            let mut proof =
-                (self.multiproof)(MultiProofTargetsV2 { storage_targets, ..Default::default() })
-                    .map_err(|_| CarryFallback::Proof)?;
-            for job in jobs.iter_mut().filter(|job| job.active) {
-                job.nodes =
-                    proof.storage_proofs.remove(&job.address).ok_or(CarryFallback::Proof)?;
-                if job.nodes.is_empty() {
-                    return Err(CarryFallback::Proof);
+            // Reveal each request's proofs before asking for the next, so that only one request's
+            // decoded nodes are held at a time.
+            let mut storage_targets = B256Map::default();
+            let mut requested = 0;
+            for index in 0..jobs.len() {
+                let mut targets: Vec<_> = jobs[index]
+                    .missing
+                    .drain()
+                    .map(|(key, parent)| ProofV2Target::new(key).with_parent(parent))
+                    .collect();
+                targets.sort_unstable_by_key(|target| target.key());
+                let mut targets = targets.as_slice();
+                while !targets.is_empty() {
+                    let (chunk, rest) =
+                        targets.split_at(targets.len().min(self.max_batch_slots - requested));
+                    storage_targets.insert(jobs[index].address, chunk.to_vec());
+                    requested += chunk.len();
+                    targets = rest;
+                    if requested == self.max_batch_slots {
+                        self.reveal_storage(jobs, std::mem::take(&mut storage_targets))?;
+                        self.check_size(other_bytes + StorageJob::bytes(jobs))?;
+                        requested = 0;
+                    }
                 }
             }
-            for_each_job(jobs, self.parallel, |job| {
-                if !job.active {
-                    return Ok(());
-                }
-                job.trie
-                    .reveal_v2_proof_nodes(&mut job.nodes, true)
-                    .map_err(|_| CarryFallback::Proof)
-            })?;
-            self.check_size(other_bytes + StorageJob::bytes(jobs))?;
+            if !storage_targets.is_empty() {
+                self.reveal_storage(jobs, storage_targets)?;
+                self.check_size(other_bytes + StorageJob::bytes(jobs))?;
+            }
         }
         Err(CarryFallback::ProofRounds)
+    }
+
+    /// Requests proofs for `storage_targets` and reveals them in the matching jobs.
+    fn reveal_storage(
+        &mut self,
+        jobs: &mut [StorageJob],
+        storage_targets: B256Map<Vec<ProofV2Target>>,
+    ) -> Result<(), CarryFallback> {
+        let expected = storage_targets.len();
+        self.stats.proof_requests += 1;
+        let mut proof =
+            (self.multiproof)(MultiProofTargetsV2 { storage_targets, ..Default::default() })
+                .map_err(|_| CarryFallback::Proof)?;
+        let mut received = 0;
+        for job in jobs.iter_mut() {
+            job.nodes = proof.storage_proofs.remove(&job.address).unwrap_or_default();
+            received += usize::from(!job.nodes.is_empty());
+        }
+        // Every requested trie needs a proof. One without targets must not receive any.
+        if received != expected {
+            return Err(CarryFallback::Proof);
+        }
+        for_each_job(jobs, self.parallel, |job| {
+            if job.nodes.is_empty() {
+                return Ok(());
+            }
+            let mut nodes = std::mem::take(&mut job.nodes);
+            job.trie.reveal_v2_proof_nodes(&mut nodes, true).map_err(|_| CarryFallback::Proof)
+        })
     }
 }
 
@@ -1168,6 +1243,8 @@ mod tests {
             proof_requests: u64,
             /// Number of storage tries in each request that carried storage targets.
             storage_requests: Vec<usize>,
+            /// Largest number of storage targets in one request.
+            max_targets: usize,
         }
 
         /// Applies `change` over `trie` with proofs served from the parent `state`.
@@ -1177,6 +1254,7 @@ mod tests {
             state: &HashedPostState,
             change: &HashedPostState,
             mode: Mode,
+            max_batch_slots: usize,
         ) -> Outcome {
             let (root, updates) = reference(state);
             let mut calculator = MultiProofCalculator::new(
@@ -1186,9 +1264,12 @@ mod tests {
                 Arc::new(Default::default()),
             );
             let mut storage_requests = Vec::new();
+            let mut max_targets = 0;
             let mut multiproof = |targets: MultiProofTargetsV2| {
                 if !targets.storage_targets.is_empty() {
                     storage_requests.push(targets.storage_targets.len());
+                    max_targets =
+                        max_targets.max(targets.storage_targets.values().map(Vec::len).sum());
                 }
                 calculator.multiproof(targets).map_err(ProviderError::other)
             };
@@ -1201,6 +1282,7 @@ mod tests {
                 max_bytes: DEFAULT_MAX_BYTES,
                 bytes: trie.state.estimated_memory_bytes(),
                 parallel: mode == Mode::Parallel,
+                max_batch_slots,
                 retained: &mut retained,
                 stats: &mut stats,
             };
@@ -1211,11 +1293,18 @@ mod tests {
                 apply_child(&mut trie.state, identity, change, &mut driver, &mut destroyed)
             };
             let (root, updates) = result.unwrap_or_else(|error| panic!("{mode:?}: {error:?}"));
-            Outcome { root, updates, proof_requests: stats.proof_requests, storage_requests }
+            Outcome {
+                root,
+                updates,
+                proof_requests: stats.proof_requests,
+                storage_requests,
+                max_targets,
+            }
         }
 
-        #[test]
-        fn parallel_storage_application_matches_serial_reference() {
+        /// A parent state, a child change and a grandchild change that cover the storage edge
+        /// cases.
+        fn scenario() -> (HashedPostState, HashedPostState, HashedPostState) {
             // Parent: large, small, single-slot and empty storage tries, plus many small
             // contracts so the parallel path has independent work.
             let mut parent = HashedPostState::default()
@@ -1266,18 +1355,26 @@ mod tests {
                 (key(30), slots(3..9, 1_100)),
             ]);
             second.storages.extend((8..20).map(|index| (key(index), slots(0..3, 1_200 + index))));
+            (parent, first, second)
+        }
+
+        #[test]
+        fn parallel_storage_application_matches_serial_reference() {
+            let (parent, first, second) = scenario();
             let child = merged(&parent, &first);
             let grandchild = merged(&child, &second);
 
             let mut serial = BoundedTrie::default();
-            let first_expected = apply(&mut serial, 1, &parent, &first, Mode::Serial);
+            let first_expected =
+                apply(&mut serial, 1, &parent, &first, Mode::Serial, MAX_STORAGE_BATCH_SLOTS);
             assert_eq!(first_expected.root, reference(&child).0);
-            let second_expected = apply(&mut serial, 2, &child, &second, Mode::Serial);
+            let second_expected =
+                apply(&mut serial, 2, &child, &second, Mode::Serial, MAX_STORAGE_BATCH_SLOTS);
             assert_eq!(second_expected.root, reference(&grandchild).0);
 
             for mode in [Mode::Batched, Mode::Parallel] {
                 let mut trie = BoundedTrie::default();
-                let actual = apply(&mut trie, 1, &parent, &first, mode);
+                let actual = apply(&mut trie, 1, &parent, &first, mode, MAX_STORAGE_BATCH_SLOTS);
                 // Serial requests one trie at a time. Batched requests cover every trie that needs
                 // proofs, and a later round covers only the tries still blinded after the first
                 // update pass.
@@ -1300,10 +1397,43 @@ mod tests {
                     actual.proof_requests,
                     first_expected.proof_requests
                 );
-                let actual = apply(&mut trie, 2, &child, &second, mode);
+                let actual = apply(&mut trie, 2, &child, &second, mode, MAX_STORAGE_BATCH_SLOTS);
                 assert_eq!(actual.root, second_expected.root, "{mode:?}");
                 assert_eq!(actual.updates, second_expected.updates, "{mode:?}");
             }
+        }
+
+        #[test]
+        fn bounded_storage_batches_match_serial_reference() {
+            let (parent, first, second) = scenario();
+            let child = merged(&parent, &first);
+            let mut serial = BoundedTrie::default();
+            let full = MAX_STORAGE_BATCH_SLOTS;
+            let first_expected = apply(&mut serial, 1, &parent, &first, Mode::Serial, full);
+            let second_expected = apply(&mut serial, 2, &child, &second, Mode::Serial, full);
+
+            // The largest trie changes 25 slots, so the small limits also split a single trie's
+            // proof targets across requests.
+            let mut unbounded_targets = 0;
+            for limit in [full, 1, 3, 7, 25, 40] {
+                for mode in [Mode::Batched, Mode::Parallel] {
+                    let mut trie = BoundedTrie::default();
+                    for (number, state, change, expected) in [
+                        (1, &parent, &first, &first_expected),
+                        (2, &child, &second, &second_expected),
+                    ] {
+                        let actual = apply(&mut trie, number, state, change, mode, limit);
+                        let context = format!("{mode:?}, limit {limit}, block {number}");
+                        assert_eq!(actual.root, expected.root, "{context}");
+                        assert_eq!(actual.updates, expected.updates, "{context}");
+                        assert!(actual.max_targets <= limit, "{context}: {}", actual.max_targets);
+                        if limit == full {
+                            unbounded_targets = unbounded_targets.max(actual.max_targets);
+                        }
+                    }
+                }
+            }
+            assert!(unbounded_targets > 40, "every limit must bind: {unbounded_targets}");
         }
 
         trait ZeroValues {
