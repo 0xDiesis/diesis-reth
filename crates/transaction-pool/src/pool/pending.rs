@@ -43,6 +43,11 @@ pub struct PendingPool<T: TransactionOrdering> {
     ///
     /// See also [`reth_primitives_traits::InMemorySize::size`].
     size_of: SizeTracker,
+    /// Highest base fee at or below which every stored priority is unchanged, or `None` when a
+    /// stored priority may depend on the base fee.
+    ///
+    /// Only tightens as transactions are added and is recomputed whenever priorities are.
+    priority_base_fee_limit: Option<u64>,
     /// Used to broadcast new transactions that have been added to the `PendingPool` to existing
     /// `static_files` of this pool.
     new_transaction_notifier: broadcast::Sender<PendingTransaction<T>>,
@@ -66,6 +71,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
             independent_transactions: Default::default(),
             highest_nonces: Default::default(),
             size_of: Default::default(),
+            priority_base_fee_limit: Some(u64::MAX),
             new_transaction_notifier,
         }
     }
@@ -224,6 +230,13 @@ impl<T: TransactionOrdering> PendingPool<T> {
         &mut self,
         base_fee: u64,
     ) -> Vec<Arc<ValidPoolTransaction<T::Transaction>>> {
+        // Every stored priority holds up to the limit, which is at most each fee cap, so no
+        // transaction is priced out and the rebuild would reproduce the pool unchanged.
+        if self.priority_base_fee_limit.is_some_and(|limit| base_fee <= limit) {
+            return Vec::new()
+        }
+        self.priority_base_fee_limit = Some(u64::MAX);
+
         // Create a collection for removed transactions.
         let mut removed = Vec::new();
 
@@ -249,6 +262,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
             } else {
                 // Re-insert the transaction with new priority.
                 tx.priority = self.ordering.priority(&tx.transaction.transaction, base_fee);
+                self.track_priority_base_fee_limit(&tx.transaction.transaction, base_fee);
 
                 self.size_of += tx.transaction.size();
                 if highest.is_none() {
@@ -262,6 +276,15 @@ impl<T: TransactionOrdering> PendingPool<T> {
         self.flush_highest_nonce(&mut highest, None);
 
         removed
+    }
+
+    /// Tightens [`Self::priority_base_fee_limit`] for a priority computed at `base_fee`.
+    fn track_priority_base_fee_limit(&mut self, transaction: &T::Transaction, base_fee: u64) {
+        let limit = self.ordering.base_fee_invariant_priority_limit(transaction);
+        self.priority_base_fee_limit = self
+            .priority_base_fee_limit
+            .zip(limit.filter(|limit| base_fee <= *limit))
+            .map(|(pool, transaction)| pool.min(transaction));
     }
 
     /// Writes the transaction tracked by a rebuild loop (`update_base_fee`, `update_blob_fee`) to
@@ -332,6 +355,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
 
         let submission_id = self.next_id();
         let priority = self.ordering.priority(&tx.transaction, base_fee);
+        self.track_priority_base_fee_limit(&tx.transaction, base_fee);
         let tx = PendingTransaction { submission_id, transaction: tx, priority };
 
         self.update_independents_and_highest_nonces(&tx);
@@ -730,7 +754,8 @@ mod tests {
         PoolTransaction, TransactionOrigin,
     };
     use alloy_consensus::{Transaction, TxType};
-    use alloy_primitives::Address;
+    use alloy_primitives::{Address, TxHash};
+    use rand::{rngs::StdRng, Rng, SeedableRng};
     use std::collections::HashSet;
 
     #[test]
@@ -1299,5 +1324,110 @@ mod tests {
         let _ = pool.remove_transaction(&id0);
         assert!(!pool.highest_nonces.contains_key(&sender_id));
         pool.assert_invariants();
+    }
+
+    /// Stored priorities, submission order and tracked per-sender entries, in id order.
+    fn pending_snapshot(
+        pool: &PendingPool<MockOrdering>,
+    ) -> (Vec<(TransactionId, TxHash, u64, Priority<u128>)>, Vec<TransactionId>, Vec<TransactionId>)
+    {
+        let entries = |txs: &mut dyn Iterator<Item = &PendingTransaction<MockOrdering>>| {
+            let mut ids = txs.map(|tx| *tx.transaction.id()).collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids
+        };
+        (
+            pool.by_id
+                .iter()
+                .map(|(id, tx)| {
+                    (*id, *tx.transaction.hash(), tx.submission_id, tx.priority.clone())
+                })
+                .collect(),
+            entries(&mut pool.independent_transactions.values()),
+            entries(&mut pool.highest_nonces.values()),
+        )
+    }
+
+    #[test]
+    fn update_base_fee_skip_matches_rebuild() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut factory = MockTransactionFactory::default();
+        let mut skipped_updates = 0;
+        for _ in 0..300 {
+            let mut skipping = PendingPool::new(MockOrdering::default());
+            let mut rebuilding = PendingPool::new(MockOrdering::default());
+            let mut base_fee = rng.random_range(0..100);
+            let legacy_share = if rng.random_bool(0.5) { 0.0 } else { 0.2 };
+            for _ in 0..rng.random_range(1..12) {
+                let max_fee = rng.random_range(50..400_u128);
+                let mut tx = if rng.random_bool(legacy_share) {
+                    MockTransaction::legacy().with_gas_price(max_fee)
+                } else {
+                    MockTransaction::eip1559()
+                        .with_max_fee(max_fee)
+                        .with_priority_fee(rng.random_range(1..=max_fee))
+                };
+                for _ in 0..rng.random_range(1..4) {
+                    let validated = factory.validated_arc(tx.clone());
+                    skipping.add_transaction(validated.clone(), base_fee);
+                    rebuilding.add_transaction(validated, base_fee);
+                    tx = tx.next();
+                }
+                if rng.random_bool(0.3) {
+                    base_fee = rng.random_range(0..300);
+                }
+            }
+
+            for _ in 0..6 {
+                base_fee = rng.random_range(0..450);
+                if skipping.priority_base_fee_limit.is_some_and(|limit| base_fee <= limit) {
+                    skipped_updates += 1;
+                }
+                rebuilding.priority_base_fee_limit = None;
+                let mut removed = skipping
+                    .update_base_fee(base_fee)
+                    .iter()
+                    .map(|tx| *tx.hash())
+                    .collect::<Vec<_>>();
+                let mut expected = rebuilding
+                    .update_base_fee(base_fee)
+                    .iter()
+                    .map(|tx| *tx.hash())
+                    .collect::<Vec<_>>();
+                removed.sort_unstable();
+                expected.sort_unstable();
+                assert_eq!(removed, expected);
+                assert_eq!(pending_snapshot(&skipping), pending_snapshot(&rebuilding));
+                assert_eq!(skipping.size(), rebuilding.size());
+                skipping.assert_invariants();
+            }
+        }
+        assert!(skipped_updates > 200, "only {skipped_updates} skipped updates");
+    }
+
+    #[test]
+    fn update_base_fee_skips_rebuild_within_priority_fee_headroom() {
+        let mut pool = PendingPool::new(MockOrdering::default());
+        let mut factory = MockTransactionFactory::default();
+        let tx = factory
+            .validated_arc(MockTransaction::eip1559().with_max_fee(100).with_priority_fee(30));
+        pool.add_transaction(tx.clone(), 10);
+        assert_eq!(pool.priority_base_fee_limit, Some(70));
+
+        assert!(pool.update_base_fee(70).is_empty());
+        assert_eq!(pool.priority_base_fee_limit, Some(70));
+
+        // Past the headroom the tip shrinks, so priorities are recomputed.
+        assert!(pool.update_base_fee(71).is_empty());
+        assert_eq!(pool.get(tx.id()).unwrap().priority, Priority::Value(29));
+        assert_eq!(pool.priority_base_fee_limit, None);
+
+        // A legacy transaction's tip moves with every base fee.
+        let mut pool = PendingPool::new(MockOrdering::default());
+        pool.add_transaction(
+            factory.validated_arc(MockTransaction::legacy().with_gas_price(100)),
+            10,
+        );
+        assert_eq!(pool.priority_base_fee_limit, None);
     }
 }

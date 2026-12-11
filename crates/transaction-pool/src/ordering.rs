@@ -56,6 +56,17 @@ pub trait TransactionOrdering: Debug + Send + Sync + 'static {
         transaction: &Self::Transaction,
         base_fee: u64,
     ) -> Priority<Self::PriorityValue>;
+
+    /// Returns the highest base fee up to which [`Self::priority`] returns the same value for
+    /// every base fee.
+    ///
+    /// The pending pool keeps its stored priorities on a base fee increase when every pending
+    /// transaction's priority was computed, and the new base fee lies, at or below this value.
+    /// `None`, the default, means the priority may change with any base fee, so the pool
+    /// recomputes it on every base fee increase.
+    fn base_fee_invariant_priority_limit(&self, _transaction: &Self::Transaction) -> Option<u64> {
+        None
+    }
 }
 
 /// Default ordering for the pool.
@@ -82,6 +93,14 @@ where
         base_fee: u64,
     ) -> Priority<Self::PriorityValue> {
         transaction.effective_tip_per_gas(base_fee).into()
+    }
+
+    /// The effective tip is the priority fee while the fee cap leaves at least that much above
+    /// the base fee. Transactions without a priority fee pay a tip that moves with every base fee.
+    fn base_fee_invariant_priority_limit(&self, transaction: &Self::Transaction) -> Option<u64> {
+        let headroom =
+            transaction.max_fee_per_gas().checked_sub(transaction.max_priority_fee_per_gas()?)?;
+        Some(u64::try_from(headroom).unwrap_or(u64::MAX))
     }
 }
 
