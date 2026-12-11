@@ -248,6 +248,8 @@ pub struct ExExManager<P, N: NodePrimitives> {
 
     /// Write-Ahead Log for the [`ExExNotification`]s.
     wal: Wal<N>,
+    /// Whether blockchain tree notifications are committed to and finalized in the WAL.
+    wal_mode: ExExWalMode,
     /// A stream of finalized headers.
     finalized_header_stream: ForkChoiceStream<SealedHeader<N::BlockHeader>>,
     /// The threshold for the number of blocks in the WAL before emitting a warning.
@@ -257,6 +259,29 @@ pub struct ExExManager<P, N: NodePrimitives> {
     handle: ExExManagerHandle<N>,
     /// Metrics for the `ExEx` manager.
     metrics: ExExManagerMetrics,
+}
+
+/// Whether the [`ExExManager`] writes blockchain tree notifications to its WAL.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ExExWalMode {
+    /// Commit each blockchain tree notification before delivery and finalize the WAL as ExExes
+    /// report finished heights.
+    #[default]
+    Enabled,
+    /// Deliver notifications without writing them to the WAL.
+    ///
+    /// This removes a serialization and an `fsync` per block. Installed ExExes must reconcile
+    /// their own state on restart: the WAL cannot replay notifications or supply reverted
+    /// blocks when an ExEx head is not canonical. Files written by an earlier enabled run are
+    /// left in place and are no longer finalized.
+    Disabled,
+}
+
+impl ExExWalMode {
+    /// Whether notifications are written to the WAL.
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
 }
 
 impl<P, N> ExExManager<P, N>
@@ -310,6 +335,7 @@ where
             finished_height: finished_height_tx,
 
             wal,
+            wal_mode: ExExWalMode::Enabled,
             finalized_header_stream,
             wal_blocks_warning: DEFAULT_WAL_BLOCKS_WARNING,
 
@@ -337,6 +363,14 @@ where
     /// a value 6x higher than the default.
     pub const fn with_wal_blocks_warning(mut self, threshold: usize) -> Self {
         self.wal_blocks_warning = threshold;
+        self
+    }
+
+    /// Sets whether blockchain tree notifications are written to the WAL.
+    ///
+    /// See [`ExExWalMode::Disabled`] for the recovery trade-off.
+    pub const fn with_wal_mode(mut self, mode: ExExWalMode) -> Self {
+        self.wal_mode = mode;
         self
     }
 
@@ -474,7 +508,9 @@ where
         while let Poll::Ready(finalized_header) = this.finalized_header_stream.poll_next_unpin(cx) {
             last_finalized_header = finalized_header;
         }
-        if let Some(header) = last_finalized_header {
+        if let Some(header) = last_finalized_header &&
+            this.wal_mode.is_enabled()
+        {
             this.finalize_wal(header)?;
         }
 
@@ -489,6 +525,9 @@ where
                 // Commit to WAL only notifications from blockchain tree. Pipeline notifications
                 // always contain only finalized blocks.
                 match source {
+                    ExExNotificationSource::BlockchainTree if !this.wal_mode.is_enabled() => {
+                        debug!(target: "exex::manager", ?committed_tip, ?reverted_tip, "WAL is disabled, skipping WAL commit");
+                    }
                     ExExNotificationSource::BlockchainTree => {
                         debug!(target: "exex::manager", ?committed_tip, ?reverted_tip, "Committing notification to WAL");
                         this.wal.commit(&notification)?;
@@ -1416,6 +1455,69 @@ mod tests {
         // WAL is finalized
         assert_eq!(exex_manager.wal.iter_notifications()?.next().transpose()?, None);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disabled_wal_delivers_notifications_and_finished_height_without_files(
+    ) -> eyre::Result<()> {
+        let mut rng = generators::rng();
+        let provider_factory = create_test_provider_factory();
+        let genesis_hash = init_genesis(&provider_factory).unwrap();
+        let genesis_block = provider_factory
+            .sealed_block_with_senders(genesis_hash.into(), TransactionVariant::NoHash)
+            .unwrap()
+            .ok_or_else(|| eyre::eyre!("genesis block not found"))?;
+        let block = random_block(
+            &mut rng,
+            genesis_block.number + 1,
+            BlockParams { parent: Some(genesis_hash), ..Default::default() },
+        )
+        .try_recover()
+        .unwrap();
+        let provider_rw = provider_factory.database_provider_rw().unwrap();
+        provider_rw.insert_block(&block).unwrap();
+        provider_rw.commit().unwrap();
+        let provider = BlockchainProvider::new(provider_factory).unwrap();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let wal = Wal::new(temp_dir.path()).unwrap();
+        let wal_files = || std::fs::read_dir(temp_dir.path()).unwrap().count();
+        let (exex_handle, events_tx, mut notifications) = ExExHandle::new(
+            "test_exex".to_string(),
+            Default::default(),
+            provider.clone(),
+            EthEvmConfig::mainnet(),
+            wal.handle(),
+        );
+        let notification = ExExNotification::ChainCommitted {
+            new: Arc::new(Chain::new(vec![block.clone()], Default::default(), Default::default())),
+        };
+        let (finalized_headers_tx, rx) = watch::channel(None);
+        let mut exex_manager = std::pin::pin!(ExExManager::new(
+            provider,
+            vec![exex_handle],
+            2,
+            wal,
+            ForkChoiceStream::new(rx),
+        )
+        .with_wal_mode(ExExWalMode::Disabled));
+        let finished_height = exex_manager.handle().finished_height();
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+
+        exex_manager.handle().send(ExExNotificationSource::BlockchainTree, notification.clone())?;
+        assert!(exex_manager.as_mut().poll(&mut cx)?.is_pending());
+        assert_eq!(notifications.try_poll_next_unpin(&mut cx)?, Poll::Ready(Some(notification)));
+        assert_eq!(*finished_height.borrow(), FinishedExExHeight::NotReady);
+
+        events_tx.send(ExExEvent::FinishedHeight(block.num_hash())).unwrap();
+        finalized_headers_tx.send(Some(block.clone_sealed_header()))?;
+        assert!(exex_manager.as_mut().poll(&mut cx)?.is_pending());
+        assert_eq!(*finished_height.borrow(), FinishedExExHeight::Height(block.number));
+
+        assert_eq!(exex_manager.wal.num_blocks(), 0);
+        assert_eq!(exex_manager.wal.iter_notifications()?.next().transpose()?, None);
+        assert_eq!(wal_files(), 0);
         Ok(())
     }
 

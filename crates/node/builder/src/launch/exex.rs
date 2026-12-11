@@ -5,16 +5,19 @@ use futures::future;
 use reth_chain_state::ForkChoiceSubscriptions;
 use reth_chainspec::EthChainSpec;
 use reth_exex::{
-    ExExContext, ExExHandle, ExExManager, ExExManagerHandle, ExExNotificationSource, Wal,
-    DEFAULT_EXEX_MANAGER_CAPACITY, DEFAULT_WAL_BLOCKS_WARNING,
+    ExExContext, ExExHandle, ExExManager, ExExManagerHandle, ExExNotificationSource, ExExWalMode,
+    Wal, DEFAULT_EXEX_MANAGER_CAPACITY, DEFAULT_WAL_BLOCKS_WARNING,
 };
 use reth_node_api::{FullNodeComponents, NodeTypes, PrimitivesTy};
 use reth_provider::CanonStateSubscriptions;
-use reth_tracing::tracing::{debug, info};
+use reth_tracing::tracing::{debug, info, warn};
 use std::{fmt, fmt::Debug};
 use tracing::Instrument;
 
 use crate::{common::WithConfigs, exex::BoxedLaunchExEx};
+
+/// Environment switch that disables the ExEx WAL when set to `true`.
+const EXEX_WAL_DISABLED_ENV: &str = "DIESIS_EXEX_WAL_DISABLED";
 
 /// Can launch execution extensions.
 pub struct ExExLauncher<Node: FullNodeComponents> {
@@ -26,6 +29,8 @@ pub struct ExExLauncher<Node: FullNodeComponents> {
     wal_blocks_warning: usize,
     /// The max notification buffer capacity for the ExEx manager.
     capacity: usize,
+    /// Whether the ExEx manager writes notifications to its WAL.
+    wal_mode: ExExWalMode,
 }
 
 impl<Node: FullNodeComponents> ExExLauncher<Node> {
@@ -43,7 +48,16 @@ impl<Node: FullNodeComponents> ExExLauncher<Node> {
             config_container,
             wal_blocks_warning: DEFAULT_WAL_BLOCKS_WARNING,
             capacity: DEFAULT_EXEX_MANAGER_CAPACITY,
+            wal_mode: ExExWalMode::Enabled,
         }
+    }
+
+    /// Sets whether the [`ExExManager`] writes notifications to its WAL.
+    ///
+    /// `DIESIS_EXEX_WAL_DISABLED=true|false` overrides this setting at launch.
+    pub const fn with_wal_mode(mut self, mode: ExExWalMode) -> Self {
+        self.wal_mode = mode;
+        self
     }
 
     /// Sets the threshold for the number of blocks in the WAL before emitting a warning.
@@ -69,8 +83,15 @@ impl<Node: FullNodeComponents> ExExLauncher<Node> {
     pub async fn launch(
         self,
     ) -> eyre::Result<Option<ExExManagerHandle<PrimitivesTy<Node::Types>>>> {
-        let Self { head, extensions, components, config_container, wal_blocks_warning, capacity } =
-            self;
+        let Self {
+            head,
+            extensions,
+            components,
+            config_container,
+            wal_blocks_warning,
+            capacity,
+            wal_mode,
+        } = self;
         let head = BlockNumHash::new(head.number, head.hash);
 
         if extensions.is_empty() {
@@ -78,7 +99,9 @@ impl<Node: FullNodeComponents> ExExLauncher<Node> {
             return Ok(None)
         }
 
-        info!(target: "reth::cli", "Loading ExEx Write-Ahead Log...");
+        let wal_mode =
+            wal_mode_from_env(std::env::var(EXEX_WAL_DISABLED_ENV).ok().as_deref(), wal_mode)?;
+        info!(target: "reth::cli", ?wal_mode, "Loading ExEx Write-Ahead Log...");
         let exex_wal = Wal::new(
             config_container
                 .config
@@ -87,6 +110,14 @@ impl<Node: FullNodeComponents> ExExLauncher<Node> {
                 .resolve_datadir(config_container.config.chain.chain())
                 .exex_wal(),
         )?;
+
+        if !wal_mode.is_enabled() && exex_wal.num_blocks() > 0 {
+            warn!(
+                target: "reth::cli",
+                blocks = exex_wal.num_blocks(),
+                "ExEx WAL is disabled but holds notifications from an earlier run; they will not be finalized"
+            );
+        }
 
         let mut exex_handles = Vec::with_capacity(extensions.len());
         let mut exexes = Vec::with_capacity(extensions.len());
@@ -148,7 +179,8 @@ impl<Node: FullNodeComponents> ExExLauncher<Node> {
             exex_wal,
             components.provider().finalized_block_stream(),
         )
-        .with_wal_blocks_warning(wal_blocks_warning);
+        .with_wal_blocks_warning(wal_blocks_warning)
+        .with_wal_mode(wal_mode);
         let exex_manager_handle = exex_manager.handle();
         components.task_executor().spawn_critical_task("exex manager", async move {
             exex_manager.await.expect("exex manager crashed");
@@ -184,5 +216,39 @@ impl<Node: FullNodeComponents> Debug for ExExLauncher<Node> {
             .field("config_container", &self.config_container)
             .field("wal_blocks_warning", &self.wal_blocks_warning)
             .finish()
+    }
+}
+
+/// Resolves the WAL mode from the strict `true`/`false` value of [`EXEX_WAL_DISABLED_ENV`].
+fn wal_mode_from_env(value: Option<&str>, configured: ExExWalMode) -> eyre::Result<ExExWalMode> {
+    match value {
+        None => Ok(configured),
+        Some("true") => Ok(ExExWalMode::Disabled),
+        Some("false") => Ok(ExExWalMode::Enabled),
+        Some(other) => {
+            eyre::bail!("{EXEX_WAL_DISABLED_ENV} must be `true` or `false`, got `{other}`")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wal_mode_env_accepts_only_true_or_false() {
+        assert_eq!(wal_mode_from_env(None, ExExWalMode::Enabled).unwrap(), ExExWalMode::Enabled);
+        assert_eq!(wal_mode_from_env(None, ExExWalMode::Disabled).unwrap(), ExExWalMode::Disabled);
+        assert_eq!(
+            wal_mode_from_env(Some("true"), ExExWalMode::Enabled).unwrap(),
+            ExExWalMode::Disabled
+        );
+        assert_eq!(
+            wal_mode_from_env(Some("false"), ExExWalMode::Disabled).unwrap(),
+            ExExWalMode::Enabled
+        );
+        for value in ["", "1", "TRUE", "yes"] {
+            assert!(wal_mode_from_env(Some(value), ExExWalMode::Enabled).is_err());
+        }
     }
 }
