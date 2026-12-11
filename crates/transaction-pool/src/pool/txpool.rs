@@ -884,7 +884,6 @@ impl<T: TransactionOrdering> TxPool<T> {
             sender_unparked,
         ) {
             Ok(InsertOk { transaction, move_to, replaced_tx, mut updates, state }) => {
-                self.all_transactions.unapplied_sender_info.remove(&sender_id);
                 // Interleave update processing and new-tx insertion so that live
                 // `BestTransactions` iterators always receive transactions in nonce order.
                 // Updates are already in nonce-ascending order, so we split them around
@@ -901,6 +900,18 @@ impl<T: TransactionOrdering> TxPool<T> {
                 self.add_new_transaction(transaction.clone(), replaced_tx.clone(), move_to);
                 self.process_updates(drain, &mut outcome);
                 self.all_transactions.update_buffer = updates;
+                if self
+                    .all_transactions
+                    .txs_iter(sender_id)
+                    .next()
+                    .is_some_and(|(first, _)| first.nonce < on_chain_nonce)
+                {
+                    // Admission walks from `on_chain_nonce` upward, leaving lower-nonce
+                    // transactions unreconciled until an account update runs.
+                    self.all_transactions.unapplied_sender_info.insert(sender_id);
+                } else {
+                    self.all_transactions.unapplied_sender_info.remove(&sender_id);
+                }
                 let UpdateOutcome { promoted, discarded } = outcome;
                 self.metrics.inserted_transactions.increment(1);
 
@@ -5579,6 +5590,86 @@ mod tests {
         pool.assert_invariants();
 
         // Once applied, a follow-up refresh finds nothing left to re-evaluate.
+        assert_eq!(pool.all_transactions.refresh_sender_cost_overlay(), (vec![], vec![]));
+    }
+
+    #[test]
+    fn refresh_sender_cost_overlay_reconciles_stale_nonce_after_higher_admission() {
+        let overlay = Arc::new(HashCreditOverlay::default());
+        let mut pool = TxPool::new_with_sender_cost_overlay(
+            MockOrdering::default(),
+            PoolConfig::default(),
+            overlay,
+        );
+        let mut factory = MockTransactionFactory::default();
+        let sender = Address::with_last_byte(0x43);
+
+        let tx0 = factory.validated(
+            MockTransaction::eip1559()
+                .with_sender(sender)
+                .with_nonce(0)
+                .with_max_fee(200)
+                .with_priority_fee(200)
+                .with_gas_limit(21_000),
+        );
+        let tx1 = factory.validated(
+            MockTransaction::eip1559()
+                .with_sender(sender)
+                .with_nonce(1)
+                .with_max_fee(200)
+                .with_priority_fee(200)
+                .with_gas_limit(21_000),
+        );
+        let balance = *tx0.cost() * U256::from(10);
+        assert!(pool
+            .add_transaction(tx0.clone(), balance, 0, None)
+            .unwrap()
+            .as_pending()
+            .is_some());
+        assert!(pool
+            .add_transaction(tx1.clone(), balance, 0, None)
+            .unwrap()
+            .as_pending()
+            .is_some());
+
+        // An underpriced replacement at nonce 1 records an advanced on-chain nonce of 1.
+        let underpriced1 = factory.validated(
+            MockTransaction::eip1559()
+                .with_sender(sender)
+                .with_nonce(1)
+                .with_max_fee(100)
+                .with_priority_fee(100)
+                .with_gas_limit(21_000),
+        );
+        let err = pool.add_transaction(underpriced1, balance, 1, None).unwrap_err();
+        assert!(matches!(err.kind, PoolErrorKind::ReplacementUnderpriced));
+
+        // Accepting nonce 2 walks from on-chain nonce 1 upward, leaving nonce 0 pending.
+        let tx2 = factory.validated(
+            MockTransaction::eip1559()
+                .with_sender(sender)
+                .with_nonce(2)
+                .with_max_fee(200)
+                .with_priority_fee(200)
+                .with_gas_limit(21_000),
+        );
+        assert!(pool
+            .add_transaction(tx2.clone(), balance, 1, None)
+            .unwrap()
+            .as_pending()
+            .is_some());
+        assert_eq!(pool.pending_transactions().len(), 3);
+
+        // Even with unchanged overlay credits, refresh must reconcile and discard stale nonce 0.
+        let outcome = pool.refresh_sender_cost_overlay();
+        assert_eq!(outcome.discarded.len(), 1);
+        assert_eq!(*outcome.discarded[0].hash(), *tx0.hash());
+        let pending_hashes: HashSet<_> =
+            pool.pending_transactions().into_iter().map(|tx| *tx.hash()).collect();
+        assert_eq!(pending_hashes, HashSet::from([*tx1.hash(), *tx2.hash()]));
+        pool.assert_invariants();
+
+        // Once reconciled, a follow-up refresh finds nothing left to re-evaluate.
         assert_eq!(pool.all_transactions.refresh_sender_cost_overlay(), (vec![], vec![]));
     }
 
