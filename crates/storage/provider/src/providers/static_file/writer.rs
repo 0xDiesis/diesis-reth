@@ -16,16 +16,16 @@ use reth_static_file_types::{
     SegmentRangeInclusive, StaticFileSegment,
 };
 use reth_storage_errors::provider::{ProviderError, ProviderResult, StaticFileWriterError};
+use smallvec::SmallVec;
 use std::{
     borrow::Borrow,
     cmp::Ordering,
     fmt::Debug,
     fs::OpenOptions,
     path::{Path, PathBuf},
-    sync::{Arc, Weak},
-    thread,
+    sync::{Arc, OnceLock, Weak},
 };
-use tracing::{debug, instrument};
+use tracing::{debug, instrument, warn};
 
 /// Represents different pruning strategies for various static file segments.
 #[derive(Debug, Clone, Copy)]
@@ -204,36 +204,38 @@ impl<N: NodePrimitives> StaticFileWriters<N> {
             return Err(StaticFileWriterError::FinalizeWithPruneQueued.into());
         }
 
-        let span = tracing::Span::current();
-        thread::scope(|scope| -> ProviderResult<()> {
-            let mut dirty = guards
-                .iter_mut()
-                .filter_map(|guard| guard.as_mut())
-                .filter(|writer| writer.writer.is_dirty());
-            if let Some(first) = dirty.next() {
-                // One job per active segment, with the caller handling the first segment.
-                let mut workers = Vec::new();
-                for writer in dirty {
-                    let span = &span;
-                    workers.push(
-                        thread::Builder::new()
-                            .spawn_scoped(scope, move || {
-                                let _guard = span.enter();
-                                writer.flush_config()
-                            })
-                            .map_err(ProviderError::other)?,
-                    );
+        let mut dirty = guards
+            .iter_mut()
+            .filter_map(|guard| guard.as_mut())
+            .filter(|writer| writer.writer.is_dirty())
+            .map(|writer| (writer, Ok(())))
+            .collect::<SmallVec<[_; 6]>>();
+        if let Some(((first, first_result), rest)) = dirty.split_first_mut() {
+            // A Rayon caller can steal unrelated work while joining a scope, even across pools.
+            // Flush serially on those callers so no stolen task can reenter these writer locks.
+            if !rest.is_empty() &&
+                rayon::current_thread_index().is_none() &&
+                let Some(pool) = config_flush_pool()
+            {
+                let span = tracing::Span::current();
+                pool.in_place_scope(|scope| {
+                    for (writer, result) in rest {
+                        let span = &span;
+                        scope.spawn(move |_| {
+                            let _guard = span.enter();
+                            *result = writer.flush_config();
+                        });
+                    }
+                    *first_result = first.flush_config();
+                });
+            } else {
+                *first_result = first.flush_config();
+                for (writer, result) in rest {
+                    *result = writer.flush_config();
                 }
-                let mut result = first.flush_config();
-                for worker in workers {
-                    let flushed =
-                        worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-                    result = result.and(flushed);
-                }
-                result?;
             }
-            Ok(())
-        })?;
+        }
+        dirty.into_iter().try_for_each(|(_, result)| result)?;
 
         for writer in guards.iter_mut().filter_map(|guard| guard.as_mut()) {
             writer.publish_flushed_config()?;
@@ -242,6 +244,25 @@ impl<N: NodePrimitives> StaticFileWriters<N> {
         debug!(target: "providers::static_file", "Finalized all static file segments into disk");
         Ok(())
     }
+}
+
+fn config_flush_pool() -> Option<&'static rayon::ThreadPool> {
+    // Storage-pool tasks may need the writer locks held while these jobs run.
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        match rayon::ThreadPoolBuilder::new()
+            .num_threads(5)
+            .thread_name(|index| format!("static-config-{index}"))
+            .build()
+        {
+            Ok(pool) => Some(pool),
+            Err(error) => {
+                warn!(target: "providers::static_file", %error, "Using serial static file config flushes");
+                None
+            }
+        }
+    })
+    .as_ref()
 }
 
 /// Mutable reference to a [`StaticFileProviderRW`] behind a [`RwLockWriteGuard`].
