@@ -23,6 +23,7 @@ use reth_libmdbx::{
 use reth_storage_errors::db::LogLevel;
 use rustc_hash::FxHashMap;
 use std::{
+    env::VarError,
     ops::{Deref, Range},
     path::{Path, PathBuf},
     sync::Arc,
@@ -267,7 +268,7 @@ impl DatabaseArguments {
     fn resolve_write_map(&self) -> Result<bool, DatabaseError> {
         match self.write_map {
             Some(write_map) => Ok(write_map),
-            None => write_map_from_env(std::env::var(NO_WRITEMAP_ENV).ok().as_deref()),
+            None => write_map_from_env(std::env::var(NO_WRITEMAP_ENV)),
         }
     }
 
@@ -278,12 +279,15 @@ impl DatabaseArguments {
 }
 
 /// Parses the strict `true`/`false` value of [`NO_WRITEMAP_ENV`] into the `WRITEMAP` setting.
-fn write_map_from_env(value: Option<&str>) -> Result<bool, DatabaseError> {
-    match value {
-        None | Some("false") => Ok(true),
-        Some("true") => Ok(false),
-        Some(other) => Err(DatabaseError::Other(format!(
+fn write_map_from_env(value: Result<String, VarError>) -> Result<bool, DatabaseError> {
+    match value.as_deref() {
+        Err(VarError::NotPresent) | Ok("false") => Ok(true),
+        Ok("true") => Ok(false),
+        Ok(other) => Err(DatabaseError::Other(format!(
             "{NO_WRITEMAP_ENV} must be `true` or `false`, got `{other}`"
+        ))),
+        Err(error) => Err(DatabaseError::Other(format!(
+            "{NO_WRITEMAP_ENV} must be `true` or `false`: {error}"
         ))),
     }
 }
@@ -832,12 +836,14 @@ mod tests {
 
     #[test]
     fn no_writemap_env_accepts_only_true_or_false() {
-        assert!(write_map_from_env(None).unwrap());
-        assert!(write_map_from_env(Some("false")).unwrap());
-        assert!(!write_map_from_env(Some("true")).unwrap());
+        let parse = |value: &str| write_map_from_env(Ok(value.to_owned()));
+        assert!(write_map_from_env(Err(VarError::NotPresent)).unwrap());
+        assert!(parse("false").unwrap());
+        assert!(!parse("true").unwrap());
         for value in ["", "1", "TRUE"] {
-            assert!(write_map_from_env(Some(value)).is_err());
+            assert!(parse(value).is_err());
         }
+        assert!(write_map_from_env(Err(VarError::NotUnicode("true".into()))).is_err());
     }
 
     #[test]
