@@ -1487,7 +1487,7 @@ fn execution_test_chain_spec() -> Arc<ChainSpec> {
 }
 
 #[test]
-fn block_senders_are_recovered_through_the_shared_cache() {
+fn block_senders_ignore_preloaded_transaction_hashes() {
     use alloy_consensus::{
         transaction::{SignerRecoverable, TxHashRef},
         TxLegacy,
@@ -1510,35 +1510,36 @@ fn block_senders_are_recovered_through_the_shared_cache() {
         .expect("insert genesis block");
     provider_rw.commit().expect("commit genesis block");
     let provider = BlockchainProvider::new(provider).expect("open blockchain provider");
-    let signed = |nonce| {
-        TransactionSigned::new_unhashed(
-            Transaction::Legacy(TxLegacy { nonce, ..Default::default() }),
-            Signature::test_signature(),
-        )
-    };
-    let (cached, uncached) = (signed(0), signed(1));
+
+    let victim = TransactionSigned::new_unhashed(
+        Transaction::Legacy(TxLegacy::default()),
+        Signature::test_signature(),
+    );
+    // Different signed contents that claim the hash of `victim`.
+    let spoofed = TransactionSigned::new(
+        Transaction::Legacy(TxLegacy { nonce: 1, ..Default::default() }),
+        Signature::test_signature(),
+        *victim.tx_hash(),
+    );
+    assert_eq!(spoofed.tx_hash(), victim.tx_hash());
     let cache = SenderRecoveryCache::new(4);
-    // Stands in for a sender recovered at ingress: it can only be returned by a cache hit.
-    let cached_sender = Address::repeat_byte(0xaa);
-    cache.recover_with(&cached, |_| Ok(cached_sender)).unwrap();
+    let victim_sender = cache.recover(&victim).unwrap();
+    // The cache itself trusts the claimed hash, so full blocks must not consult it.
+    assert_eq!(cache.recover(&spoofed).unwrap(), victim_sender);
 
     let validator = BasicEngineValidator::new(
         provider,
         Arc::new(EthBeaconConsensus::new(Arc::clone(&chain_spec))),
-        EthEvmConfig::new(chain_spec),
+        EthEvmConfig::new(chain_spec).with_sender_recovery_cache(cache.clone()),
         MockEngineValidator::default(),
         TreeConfig::default(),
         Box::new(NoopInvalidBlockHook::default()),
-        tree_harness.harness.tree.state.tree_state.overlay_manager.clone(),
+        tree_harness.harness.tree.state.tree_state.overlay_manager,
         reth_tasks::Runtime::test(),
-    )
-    .with_sender_recovery_cache(cache.clone());
+    );
     let block = SealedBlock::<Block>::seal_slow(Block {
         header: Header::default(),
-        body: BlockBody {
-            transactions: vec![cached.clone(), uncached.clone()],
-            ..Default::default()
-        },
+        body: BlockBody { transactions: vec![spoofed.clone()], ..Default::default() },
     });
     let input = BlockOrPayload::<EthEngineTypes>::Block(block.into());
     let (transactions, convert) = validator.tx_iterator_for(&input).unwrap().into_parts();
@@ -1547,9 +1548,11 @@ fn block_senders_are_recovered_through_the_shared_cache() {
         .map(|raw| *convert.convert(raw).unwrap().into_parts().1.signer())
         .collect();
 
-    let recovered = uncached.recover_signer().unwrap();
-    assert_eq!(signers, [cached_sender, recovered]);
-    assert_eq!(cache.get(uncached.tx_hash()), Some(recovered));
+    let spoofed_sender = spoofed.recover_signer().unwrap();
+    assert_ne!(spoofed_sender, victim_sender);
+    assert_eq!(signers, [spoofed_sender]);
+    // The spoofed transaction must not replace the sender cached for the real one either.
+    assert_eq!(cache.get(victim.tx_hash()), Some(victim_sender));
 }
 
 fn validate_block_with_real_provider(

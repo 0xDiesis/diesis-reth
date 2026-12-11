@@ -32,6 +32,10 @@ const LOCK_ATTEMPTS: usize = 64;
 /// Cached senders are trusted without re-checking the signature, so only senders recovered from
 /// the transaction with the keyed hash are ever inserted, and a lookup returns a sender only
 /// when the full stored hash equals the requested hash.
+///
+/// The cache keys on [`TxHashRef::tx_hash`](alloy_consensus::transaction::TxHashRef::tx_hash),
+/// which returns a preloaded hash without checking it. Callers must only pass transactions whose
+/// hash was computed from their own contents, such as freshly decoded ones.
 #[derive(Clone, Debug)]
 pub struct SenderRecoveryCache {
     sets: Arc<[CacheSet]>,
@@ -155,7 +159,7 @@ struct CacheSet {
 }
 
 // SAFETY: `entries` is only accessed through `CacheSet::with`, which holds `locked` exclusively
-// for the duration of the access, and the entries are plain `Copy` data.
+// for the duration of the access, and the entries are plain data without interior references.
 unsafe impl Sync for CacheSet {}
 
 impl CacheSet {
@@ -174,11 +178,19 @@ impl CacheSet {
             }
             spin_loop();
         }
-        // SAFETY: the successful compare-exchange above grants exclusive access until the
-        // release store below, and `f` cannot re-enter this set's lock without failing.
-        let result = f(unsafe { &mut *self.entries.get() });
-        self.locked.store(false, Ordering::Release);
-        Some(result)
+        let _unlock = UnlockOnDrop(&self.locked);
+        // SAFETY: the successful compare-exchange above grants exclusive access until `_unlock`
+        // drops, and `f` cannot re-enter this set's lock without failing.
+        Some(f(unsafe { &mut *self.entries.get() }))
+    }
+}
+
+/// Releases a set lock when the access ends, including by unwinding.
+struct UnlockOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for UnlockOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -367,6 +379,20 @@ mod tests {
             .filter(|hash| cache.get(hash) == Some(Address::from_slice(&hash[..20])))
             .count();
         assert!(hits * 1_000 > hashes.len() * 999, "hit rate {hits}/{}", hashes.len());
+    }
+
+    #[test]
+    fn panic_while_holding_a_set_releases_its_lock() {
+        let cache = SenderRecoveryCache::new(4);
+        let hash = B256::repeat_byte(0x11);
+        let sender = Address::repeat_byte(0xaa);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cache.set(&hash).with(|_| panic!("access failed"));
+        }));
+        assert!(panicked.is_err());
+
+        cache.insert(hash, sender);
+        assert_eq!(cache.get(&hash), Some(sender));
     }
 
     #[test]
