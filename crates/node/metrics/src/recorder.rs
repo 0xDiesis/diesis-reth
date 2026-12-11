@@ -1,7 +1,7 @@
 //! Prometheus recorder
 
 use eyre::WrapErr;
-use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 use metrics_util::layers::{PrefixLayer, Stack};
 use std::sync::{atomic::AtomicBool, OnceLock};
 
@@ -30,6 +30,56 @@ pub fn install_prometheus_recorder() -> &'static PrometheusRecorder {
 pub fn init_prometheus_recorder(recorder: PrometheusRecorder) -> &'static PrometheusRecorder {
     PROMETHEUS_RECORDER_HANDLE.set(recorder).expect("Prometheus recorder already installed");
     PROMETHEUS_RECORDER_HANDLE.get().expect("Prometheus recorder is set")
+}
+
+/// Environment switch that renders histograms as fixed buckets instead of summaries.
+pub const HISTOGRAM_BUCKETS_ENV: &str = "DIESIS_METRICS_HISTOGRAM_BUCKETS";
+
+/// Millisecond buckets for histograms whose names end in `_ms`.
+const MILLISECOND_BUCKETS: &[f64] = &[
+    0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1_000.0, 2_500.0,
+    5_000.0, 10_000.0, 30_000.0, 60_000.0,
+];
+
+/// Default buckets for every other histogram: seconds, counts and sizes on a 1-2.5-5 scale.
+const DEFAULT_BUCKETS: &[f64] = &[
+    0.000_01, 0.000_025, 0.000_05, 0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.01, 0.025,
+    0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1e3, 2.5e3, 5e3,
+    1e4, 2.5e4, 5e4, 1e5, 2.5e5, 5e5, 1e6, 1e7, 1e8, 1e9,
+];
+
+/// Returns the builder used by [`install_prometheus_recorder`].
+///
+/// Histograms render as summaries with `quantile` series unless
+/// `DIESIS_METRICS_HISTOGRAM_BUCKETS=true`, which renders fixed `_bucket` series instead.
+/// Both forms keep the `_sum` and `_count` series.
+pub fn default_prometheus_builder() -> eyre::Result<PrometheusBuilder> {
+    prometheus_builder(histogram_buckets_from_env(
+        std::env::var(HISTOGRAM_BUCKETS_ENV).ok().as_deref(),
+    )?)
+}
+
+fn histogram_buckets_from_env(value: Option<&str>) -> eyre::Result<bool> {
+    match value {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(other) => {
+            eyre::bail!("{HISTOGRAM_BUCKETS_ENV} must be `true` or `false`, got `{other}`")
+        }
+    }
+}
+
+fn prometheus_builder(histogram_buckets: bool) -> eyre::Result<PrometheusBuilder> {
+    let builder = PrometheusBuilder::new();
+    if !histogram_buckets {
+        return Ok(builder)
+    }
+    builder
+        .set_buckets(DEFAULT_BUCKETS)
+        .and_then(|builder| {
+            builder.set_buckets_for_metric(Matcher::Suffix("_ms".to_string()), MILLISECOND_BUCKETS)
+        })
+        .wrap_err("invalid histogram buckets")
 }
 
 /// The default Prometheus recorder handle. We use a global static to ensure that it is only
@@ -104,7 +154,7 @@ impl PrometheusRecorder {
     /// Caution: This only configures the global recorder and does not spawn the exporter.
     /// Callers must run [`Self::spawn_upkeep`] manually.
     pub fn install() -> eyre::Result<Self> {
-        Self::install_with_builder(PrometheusBuilder::new())
+        Self::install_with_builder(default_prometheus_builder()?)
     }
 
     /// Installs Prometheus as the metrics recorder with a custom builder.
@@ -143,5 +193,48 @@ mod tests {
 
         let metrics = recorder.handle().render();
         assert!(metrics.contains("process_cpu_seconds_total"), "{metrics:?}");
+    }
+
+    fn render_histograms(histogram_buckets: bool) -> String {
+        let recorder = prometheus_builder(histogram_buckets).unwrap().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            for value in [0.3, 4.0, 40.0] {
+                metrics::histogram!("test_latency_ms").record(value);
+                metrics::histogram!("test_duration").record(value / 1_000.0);
+            }
+        });
+        handle.render()
+    }
+
+    #[test]
+    fn histograms_stay_summaries_unless_buckets_are_enabled() {
+        let summary = render_histograms(false);
+        assert!(summary.contains("test_latency_ms{quantile=\"0.5\"}"), "{summary}");
+        assert!(!summary.contains("_bucket"), "{summary}");
+
+        let buckets = render_histograms(true);
+        assert!(!buckets.contains("quantile="), "{buckets}");
+        assert!(buckets.contains("test_latency_ms_bucket{le=\"0.5\"} 1"), "{buckets}");
+        assert!(buckets.contains("test_latency_ms_bucket{le=\"5\"} 2"), "{buckets}");
+        assert!(buckets.contains("test_latency_ms_bucket{le=\"+Inf\"} 3"), "{buckets}");
+        assert!(buckets.contains("test_duration_bucket{le=\"0.0005\"} 1"), "{buckets}");
+
+        for rendered in [summary, buckets] {
+            for name in ["test_latency_ms", "test_duration"] {
+                assert!(rendered.contains(&format!("{name}_sum ")), "{rendered}");
+                assert!(rendered.contains(&format!("{name}_count 3")), "{rendered}");
+            }
+        }
+    }
+
+    #[test]
+    fn histogram_bucket_env_accepts_only_true_or_false() {
+        assert!(!histogram_buckets_from_env(None).unwrap());
+        assert!(!histogram_buckets_from_env(Some("false")).unwrap());
+        assert!(histogram_buckets_from_env(Some("true")).unwrap());
+        for value in ["", "1", "TRUE"] {
+            assert!(histogram_buckets_from_env(Some(value)).is_err());
+        }
     }
 }

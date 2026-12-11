@@ -8,20 +8,36 @@ use crate::{
 };
 use bytes::Bytes;
 use eyre::WrapErr;
-use http::{header::CONTENT_TYPE, HeaderValue, Request, Response, StatusCode};
+use http::{
+    header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, VARY},
+    HeaderMap, HeaderValue, Request, Response, StatusCode,
+};
 use http_body_util::{BodyExt, Full};
 use metrics::describe_gauge;
 use metrics_process::Collector;
 use reqwest::Client;
 use reth_metrics::metrics::Unit;
 use reth_tasks::TaskExecutor;
-use std::{convert::Infallible, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    io::Write,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::Semaphore;
 use tower::Service;
 use tower_http::compression::Compression;
 
 /// Bound rendering and compression work across all metrics connections.
 const MAX_CONCURRENT_METRICS_REQUESTS: usize = 4;
+
+/// Environment setting for the metrics response cache lifetime in milliseconds. `0` disables it.
+pub const METRICS_CACHE_MS_ENV: &str = "DIESIS_METRICS_CACHE_MS";
+
+/// Default metrics response cache lifetime.
+const DEFAULT_METRICS_CACHE_TTL: Duration = Duration::from_secs(2);
 
 /// Configuration for the [`MetricServer`]
 #[derive(Debug)]
@@ -35,6 +51,7 @@ pub struct MetricServerConfig {
     push_gateway_url: Option<String>,
     push_gateway_interval: Duration,
     pprof_dump_dir: PathBuf,
+    response_cache_ttl: Option<Duration>,
 }
 
 impl MetricServerConfig {
@@ -57,6 +74,23 @@ impl MetricServerConfig {
             push_gateway_url: None,
             push_gateway_interval: Duration::from_secs(5),
             pprof_dump_dir,
+            response_cache_ttl: None,
+        }
+    }
+
+    /// Sets how long a rendered `/metrics` response is shared by later scrapes.
+    ///
+    /// Without this setting, `DIESIS_METRICS_CACHE_MS` selects the lifetime and the default is
+    /// two seconds. A zero lifetime renders every scrape.
+    pub const fn with_response_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.response_cache_ttl = Some(ttl);
+        self
+    }
+
+    fn response_cache_ttl(&self) -> eyre::Result<Duration> {
+        match self.response_cache_ttl {
+            Some(ttl) => Ok(ttl),
+            None => cache_ttl_from_env(std::env::var(METRICS_CACHE_MS_ENV).ok().as_deref()),
         }
     }
 
@@ -98,6 +132,7 @@ impl MetricServer {
             push_gateway_url,
             push_gateway_interval,
             pprof_dump_dir,
+            response_cache_ttl: _,
         } = &self.config;
 
         let hooks_for_endpoint = hooks.clone();
@@ -156,6 +191,7 @@ impl MetricServer {
         tracing::info!(target: "reth::cli", "Starting metrics endpoint at {}", listener.local_addr().unwrap());
 
         let executor = task_executor.clone();
+        let cache = Arc::new(MetricsResponseCache::new(self.config.response_cache_ttl()?));
         let requests = Arc::new(Semaphore::new(MAX_CONCURRENT_METRICS_REQUESTS));
         task_executor.spawn_with_graceful_shutdown_signal(async move |mut signal| loop {
             let io = tokio::select! {
@@ -176,14 +212,24 @@ impl MetricServer {
             let pprof_dump_dir = pprof_dump_dir.clone();
             let executor = executor.clone();
             let compression_executor = executor.clone();
+            let cache = cache.clone();
             let service = tower::service_fn(move |req: Request<_>| {
                 let hook = hook.clone();
                 let pprof_dump_dir = pprof_dump_dir.clone();
                 let executor = executor.clone();
+                let cache = cache.clone();
                 async move {
-                    let response =
-                        handle_request(req.uri().path(), hook, executor, handle, &pprof_dump_dir)
-                            .await;
+                    let gzip = accepts_gzip(req.headers());
+                    let response = handle_request(
+                        req.uri().path(),
+                        hook,
+                        executor,
+                        handle,
+                        &pprof_dump_dir,
+                        &cache,
+                        gzip,
+                    )
+                    .await;
                     Ok::<_, Infallible>(response)
                 }
             });
@@ -411,20 +457,25 @@ async fn handle_request<F: Hook>(
     executor: TaskExecutor,
     handle: &crate::recorder::PrometheusRecorder,
     pprof_dump_dir: &PathBuf,
+    cache: &MetricsResponseCache,
+    gzip: bool,
 ) -> Response<Full<Bytes>> {
     match path {
         "/debug/pprof/heap" => handle_pprof_heap(pprof_dump_dir),
         "/debug/tokio/dump" => handle_tokio_dump().await,
         _ => {
             let metrics_handle = handle.handle().clone();
-            let metrics = match executor
-                .spawn_blocking(move || {
-                    hook();
-                    metrics_handle.render()
-                })
-                .await
-            {
-                Ok(metrics) => metrics,
+            let render = move || {
+                hook();
+                metrics_handle.render()
+            };
+            let body = if cache.ttl.is_zero() {
+                executor.spawn_blocking(render).await.map(|metrics| (Bytes::from(metrics), false))
+            } else {
+                cache.body(&executor, render, gzip).await
+            };
+            let (body, gzipped) = match body {
+                Ok(body) => body,
                 Err(err) => {
                     let mut response = Response::new(Full::new(Bytes::from(format!(
                         "Failed to collect metrics: {err}"
@@ -433,10 +484,108 @@ async fn handle_request<F: Hook>(
                     return response;
                 }
             };
-            let mut response = Response::new(Full::new(Bytes::from(metrics)));
-            response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+            let mut response = Response::new(Full::new(body));
+            let headers = response.headers_mut();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+            if gzipped {
+                // The compression layer leaves responses with a content encoding untouched.
+                headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+                headers.insert(VARY, HeaderValue::from_static("accept-encoding"));
+            }
             response
         }
+    }
+}
+
+/// Shares one rendered `/metrics` body, and its gzip encoding, between scrapes for a short
+/// lifetime. Concurrent scrapes of a stale body wait for a single render.
+#[derive(Debug)]
+struct MetricsResponseCache {
+    ttl: Duration,
+    rendered: tokio::sync::Mutex<Option<RenderedMetrics>>,
+}
+
+#[derive(Debug)]
+struct RenderedMetrics {
+    started: Instant,
+    text: Bytes,
+    gzip: Option<Bytes>,
+}
+
+impl MetricsResponseCache {
+    const fn new(ttl: Duration) -> Self {
+        Self { ttl, rendered: tokio::sync::Mutex::const_new(None) }
+    }
+
+    /// Returns the cached body, rendering it first when it is older than the lifetime. The
+    /// returned flag is set when the body is gzip encoded.
+    async fn body(
+        &self,
+        executor: &TaskExecutor,
+        render: impl FnOnce() -> String + Send + 'static,
+        gzip: bool,
+    ) -> Result<(Bytes, bool), tokio::task::JoinError> {
+        let mut rendered = self.rendered.lock().await;
+        let rendered = match &mut *rendered {
+            Some(current) if current.started.elapsed() < self.ttl => current,
+            slot => {
+                // Age the entry from the start of collection so values are never older than
+                // the lifetime plus one render.
+                let started = Instant::now();
+                let text = Bytes::from(executor.spawn_blocking(render).await?);
+                slot.insert(RenderedMetrics { started, text, gzip: None })
+            }
+        };
+        if !gzip {
+            return Ok((rendered.text.clone(), false))
+        }
+        if rendered.gzip.is_none() {
+            let text = rendered.text.clone();
+            rendered.gzip = Some(executor.spawn_blocking(move || gzip_bytes(&text)).await?);
+        }
+        Ok((rendered.gzip.clone().expect("gzip body was just stored"), true))
+    }
+}
+
+fn gzip_bytes(text: &[u8]) -> Bytes {
+    let mut encoder = flate2::write::GzEncoder::new(
+        Vec::with_capacity(text.len() / 4),
+        flate2::Compression::default(),
+    );
+    encoder.write_all(text).expect("writing to a Vec cannot fail");
+    Bytes::from(encoder.finish().expect("writing to a Vec cannot fail"))
+}
+
+/// Whether the request accepts a gzip response, honoring `q=0` refusals.
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let (mut gzip, mut wildcard) = (None, None);
+    for value in headers.get_all(ACCEPT_ENCODING) {
+        let Ok(value) = value.to_str() else { continue };
+        for item in value.split(',') {
+            let mut parts = item.split(';');
+            let coding = parts.next().unwrap_or_default().trim();
+            let accepted = parts
+                .find_map(|param| param.trim().strip_prefix("q="))
+                .map_or(Some(true), |q| q.trim().parse::<f32>().ok().map(|q| q > 0.0))
+                .unwrap_or(false);
+            if coding.eq_ignore_ascii_case("gzip") {
+                gzip = Some(accepted);
+            } else if coding == "*" {
+                wildcard = Some(accepted);
+            }
+        }
+    }
+    gzip.or(wildcard).unwrap_or(false)
+}
+
+fn cache_ttl_from_env(value: Option<&str>) -> eyre::Result<Duration> {
+    match value {
+        None => Ok(DEFAULT_METRICS_CACHE_TTL),
+        Some(value) => value.parse().map(Duration::from_millis).map_err(|_| {
+            eyre::eyre!(
+                "{METRICS_CACHE_MS_ENV} must be a whole number of milliseconds, got `{value}`"
+            )
+        }),
     }
 }
 
@@ -605,7 +754,9 @@ mod tests {
             hooks,
             std::env::temp_dir(),
         )
-        .with_storage_settings_info(storage_settings_info);
+        .with_storage_settings_info(storage_settings_info)
+        // The busy-endpoint checks below need every scrape to run its own collector.
+        .with_response_cache_ttl(Duration::ZERO);
 
         let server = MetricServer::new(config);
         server.serve().await.unwrap();
@@ -731,6 +882,110 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn cached_metrics_share_one_collection_and_gzip_body() {
+        install_prometheus_recorder();
+        let runtime = Runtime::test();
+        let version_info = VersionInfo {
+            version: "test",
+            build_timestamp: "test",
+            cargo_features: "test",
+            git_sha: "test",
+            target_triple: "test",
+            build_profile: "test",
+        };
+        let config = MetricServerConfig::new(
+            get_random_available_addr(),
+            version_info,
+            ChainSpecInfo { name: "test".to_string() },
+            runtime.clone(),
+            Hooks::builder().build(),
+            std::env::temp_dir(),
+        )
+        .with_response_cache_ttl(Duration::from_secs(60));
+        let server = MetricServer::new(config);
+        let addr = get_random_available_addr();
+        let collections = Arc::new(AtomicUsize::new(0));
+        let hook = {
+            let collections = collections.clone();
+            Arc::new(move || {
+                let collection = collections.fetch_add(1, Ordering::SeqCst) + 1;
+                metrics::gauge!("test_cached_metrics_collection").set(collection as f64);
+                // Hold the render long enough for overlapping scrapes to queue behind it.
+                std::thread::sleep(Duration::from_millis(100));
+            })
+        };
+        server.start_endpoint(addr, hook, runtime.clone(), std::env::temp_dir()).await.unwrap();
+
+        let url = format!("http://{addr}");
+        let client = Client::builder()
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let mut scrapes = tokio::task::JoinSet::new();
+        for accept_encoding in ["gzip", "identity", "br, gzip;q=0.5", "gzip;q=0"] {
+            let client = client.clone();
+            let url = url.clone();
+            scrapes.spawn(async move {
+                let response =
+                    client.get(url).header(ACCEPT_ENCODING, accept_encoding).send().await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.headers()[CONTENT_TYPE], "text/plain");
+                assert_eq!(response.headers()[VARY], "accept-encoding");
+                let gzip = response.headers().get(CONTENT_ENCODING).is_some();
+                let bytes = response.bytes().await.unwrap();
+                if gzip {
+                    let mut decoded = String::new();
+                    GzDecoder::new(bytes.as_ref()).read_to_string(&mut decoded).unwrap();
+                    (accept_encoding, gzip, decoded)
+                } else {
+                    (accept_encoding, gzip, String::from_utf8(bytes.to_vec()).unwrap())
+                }
+            });
+        }
+        let mut bodies = Vec::new();
+        while let Some(result) = scrapes.join_next().await {
+            let (accept_encoding, gzip, body) = result.unwrap();
+            assert_eq!(gzip, !accept_encoding.ends_with("q=0") && accept_encoding != "identity");
+            bodies.push(body);
+        }
+        assert_eq!(collections.load(Ordering::SeqCst), 1);
+        assert!(bodies[0].contains("test_cached_metrics_collection 1"), "{}", bodies[0]);
+        assert!(bodies.iter().all(|body| *body == bodies[0]));
+
+        drop(runtime);
+    }
+
+    #[test]
+    fn accept_encoding_honors_quality_values() {
+        let accepts = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(ACCEPT_ENCODING, HeaderValue::from_str(value).unwrap());
+            accepts_gzip(&headers)
+        };
+        assert!(accepts("gzip"));
+        assert!(accepts("br, GZIP;q=0.5"));
+        assert!(accepts("*"));
+        assert!(!accepts("gzip;q=0"));
+        assert!(!accepts("gzip;q=0.0, *"));
+        assert!(!accepts("identity"));
+        assert!(!accepts("br"));
+        assert!(!accepts_gzip(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn cache_lifetime_env_is_whole_milliseconds() {
+        assert_eq!(cache_ttl_from_env(None).unwrap(), Duration::from_secs(2));
+        assert_eq!(cache_ttl_from_env(Some("0")).unwrap(), Duration::ZERO);
+        assert_eq!(cache_ttl_from_env(Some("250")).unwrap(), Duration::from_millis(250));
+        assert!(cache_ttl_from_env(Some("1.5")).is_err());
+        assert!(cache_ttl_from_env(Some("")).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_background_hooks_do_not_block_collection() {
         install_prometheus_recorder();
 
@@ -773,7 +1028,9 @@ mod tests {
             runtime.clone(),
             hooks,
             std::env::temp_dir(),
-        );
+        )
+        // The follow-up scrape must render the background hook's new value.
+        .with_response_cache_ttl(Duration::ZERO);
 
         MetricServer::new(config).serve().await.unwrap();
 
