@@ -478,6 +478,10 @@ where
         let (incoming_tx, incoming) = crossbeam_channel::unbounded();
 
         let (payload_builds, payload_build_finished) = PayloadBuildTracker::new();
+        writer_fence_incoming.publish_persisted(
+            persistence_state.last_persisted_block,
+            persistence_state.last_state_trie_persisted_block,
+        );
 
         Self {
             provider,
@@ -1817,6 +1821,7 @@ where
 
         debug!(target: "engine::tree", ?last_block, ?last_state_trie_block, elapsed=?start_time.elapsed(), "Finished persisting, calling finish");
         self.persistence_state.finish(last_block, last_state_trie_block);
+        self.writer_fence_incoming.publish_persisted(last_block, last_state_trie_block);
 
         let last_block_number = last_block.number;
 
@@ -2745,6 +2750,7 @@ where
             // persisted height are the same
             self.set_tree_canonical_head(new_head.num_hash());
             self.persistence_state.finish(new_head.num_hash(), new_head.num_hash());
+            self.writer_fence_incoming.publish_persisted(new_head.num_hash(), new_head.num_hash());
             self.persisted_head_notifier.store(new_head.number(), Ordering::Release);
 
             // update the tracked canonical head
