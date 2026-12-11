@@ -719,9 +719,12 @@ impl<T: TransactionOrdering> TxPool<T> {
         outcome
     }
 
-    /// Re-evaluate all tracked senders after a sender-cost overlay changes.
+    /// Re-evaluate the senders whose credit changed after a sender-cost overlay changes.
+    ///
+    /// Senders whose credits are unchanged keep the cumulative costs and balance checks that the
+    /// last account update applied, so only senders with a changed or revoked credit are updated.
     pub(crate) fn refresh_sender_cost_overlay(&mut self) -> UpdateOutcome<T::Transaction> {
-        let revoked = self.all_transactions.refresh_sender_cost_overlay();
+        let (revoked, changed_senders) = self.all_transactions.refresh_sender_cost_overlay();
         let mut discarded = revoked
             .iter()
             .filter_map(|hash| {
@@ -729,7 +732,13 @@ impl<T: TransactionOrdering> TxPool<T> {
                 self.remove_transaction_by_hash(hash)
             })
             .collect::<Vec<_>>();
-        let mut outcome = self.update_accounts(self.all_transactions.sender_info.clone());
+        let changed_senders = changed_senders
+            .into_iter()
+            .filter_map(|sender| {
+                self.all_transactions.sender_info.get(&sender).map(|info| (sender, info.clone()))
+            })
+            .collect();
+        let mut outcome = self.update_accounts(changed_senders);
         outcome.discarded.append(&mut discarded);
         outcome
     }
@@ -1529,19 +1538,32 @@ pub(crate) struct AllTransactions<T: PoolTransaction> {
 }
 
 impl<T: PoolTransaction> AllTransactions<T> {
-    fn refresh_sender_cost_overlay(&mut self) -> Vec<TxHash> {
+    /// Applies the overlay's current credits.
+    ///
+    /// Returns the transactions whose positive credit was revoked, which keep their previous
+    /// credit until the caller removes them, and every sender with a revoked or changed credit in
+    /// ascending order.
+    fn refresh_sender_cost_overlay(&mut self) -> (Vec<TxHash>, Vec<SenderId>) {
         let overlay = self.sender_cost_overlay.clone();
         let mut revoked = Vec::new();
-        for transaction in self.txs.values_mut() {
+        let mut changed_senders = Vec::new();
+        for (id, transaction) in &mut self.txs {
             let refreshed =
                 overlay.cost_credit(&transaction.transaction).min(*transaction.transaction.cost());
+            if refreshed == transaction.cost_credit {
+                continue
+            }
             if transaction.cost_credit > U256::ZERO && refreshed == U256::ZERO {
                 revoked.push(*transaction.transaction.hash());
             } else {
                 transaction.cost_credit = refreshed;
             }
+            // `txs` is ordered by sender, so one comparison deduplicates senders.
+            if changed_senders.last() != Some(&id.sender) {
+                changed_senders.push(id.sender);
+            }
         }
-        revoked
+        (revoked, changed_senders)
     }
 
     fn new_with_sender_cost_overlay(
@@ -5239,6 +5261,141 @@ mod tests {
             state.events.iter().filter(|event| matches!(event, OverlayEvent::Removed(_))).count(),
             3
         );
+    }
+
+    /// Overlay that credits each transaction hash with a configurable amount.
+    #[derive(Debug, Default)]
+    struct HashCreditOverlay {
+        credits: Mutex<B256Map<U256>>,
+    }
+
+    impl SenderCostOverlay<MockTransaction> for HashCreditOverlay {
+        fn cost_credit(&self, transaction: &ValidPoolTransaction<MockTransaction>) -> U256 {
+            self.credits.lock().unwrap().get(transaction.hash()).copied().unwrap_or_default()
+        }
+    }
+
+    /// Per-transaction state, sub-pool, cumulative cost and credit, in id order.
+    fn pool_snapshot<T: TransactionOrdering>(
+        pool: &TxPool<T>,
+    ) -> Vec<(TransactionId, TxState, SubPool, U256, U256)> {
+        pool.all_transactions
+            .txs
+            .iter()
+            .map(|(id, tx)| (*id, tx.state, tx.subpool, tx.cumulative_cost, tx.cost_credit))
+            .collect()
+    }
+
+    fn sorted_hashes(txs: &[Arc<ValidPoolTransaction<MockTransaction>>]) -> Vec<TxHash> {
+        let mut hashes = txs.iter().map(|tx| *tx.hash()).collect::<Vec<_>>();
+        hashes.sort_unstable();
+        hashes
+    }
+
+    #[test]
+    fn sender_cost_refresh_matches_full_account_update() {
+        let overlay = Arc::new(HashCreditOverlay::default());
+        let mut narrowed = TxPool::new_with_sender_cost_overlay(
+            MockOrdering::default(),
+            Default::default(),
+            overlay.clone(),
+        );
+        let mut full = TxPool::new_with_sender_cost_overlay(
+            MockOrdering::default(),
+            Default::default(),
+            overlay.clone(),
+        );
+        let mut factory = MockTransactionFactory::default();
+        let mut senders = Vec::new();
+        for sender in 0..16_usize {
+            let mut tx = MockTransaction::eip1559()
+                .with_gas_price(100)
+                .with_gas_limit(21_000)
+                .with_value(U256::from(1_000));
+            let mut txs = Vec::new();
+            for nonce in 0..6_usize {
+                let validated = factory.validated(tx.clone());
+                if (sender + nonce) % 3 == 0 {
+                    overlay
+                        .credits
+                        .lock()
+                        .unwrap()
+                        .insert(*validated.hash(), *validated.cost() / U256::from(2));
+                }
+                txs.push(validated);
+                tx = tx.next();
+            }
+            // Fund a sender-specific prefix so credit changes move the balance boundary.
+            let funded = sender % 7;
+            let balance = txs
+                .iter()
+                .take(funded)
+                .map(|tx| *tx.cost() - overlay.cost_credit(tx))
+                .fold(U256::from(sender), |sum, cost| sum + cost);
+            senders.push((balance, txs));
+        }
+        for (balance, txs) in &senders {
+            for tx in txs {
+                narrowed.add_transaction(tx.clone(), *balance, 0, None).unwrap();
+                full.add_transaction(tx.clone(), *balance, 0, None).unwrap();
+            }
+        }
+        assert_eq!(pool_snapshot(&narrowed), pool_snapshot(&full));
+
+        // Leave a quarter of the senders untouched, then grant, halve and revoke credit.
+        {
+            let mut credits = overlay.credits.lock().unwrap();
+            for (sender, (_, txs)) in senders.iter().enumerate() {
+                let tx = &txs[sender % txs.len()];
+                match sender % 4 {
+                    0 => {}
+                    1 => {
+                        credits.insert(*tx.hash(), *tx.cost());
+                    }
+                    2 => {
+                        if let Some(credit) = credits.get_mut(tx.hash()) {
+                            *credit /= U256::from(2);
+                        }
+                    }
+                    _ => {
+                        let credited = txs.iter().find(|tx| credits.contains_key(tx.hash()));
+                        if let Some(credited) = credited {
+                            credits.insert(*credited.hash(), U256::ZERO);
+                        }
+                    }
+                }
+            }
+        }
+
+        let narrowed_outcome = narrowed.refresh_sender_cost_overlay();
+        // Reference: the refresh that updated every tracked sender.
+        let (revoked, _) = full.all_transactions.refresh_sender_cost_overlay();
+        assert!(!revoked.is_empty());
+        let mut full_discarded =
+            revoked.iter().filter_map(|hash| full.remove_transaction_by_hash(hash)).collect();
+        let mut full_outcome = full.update_accounts(full.all_transactions.sender_info.clone());
+        full_outcome.discarded.append(&mut full_discarded);
+
+        assert_eq!(pool_snapshot(&narrowed), pool_snapshot(&full));
+        assert_eq!(
+            sorted_hashes(&narrowed_outcome.promoted),
+            sorted_hashes(&full_outcome.promoted)
+        );
+        assert!(!narrowed_outcome.promoted.is_empty());
+        assert_eq!(
+            sorted_hashes(&narrowed_outcome.discarded),
+            sorted_hashes(&full_outcome.discarded)
+        );
+        assert_eq!(narrowed.pending_transactions().len(), full.pending_transactions().len());
+        assert_eq!(narrowed.queued_transactions().len(), full.queued_transactions().len());
+        narrowed.assert_invariants();
+
+        // A second refresh and a full account update both find nothing left to change.
+        assert_eq!(narrowed.all_transactions.refresh_sender_cost_overlay(), (vec![], vec![]));
+        let followup = narrowed.update_accounts(narrowed.all_transactions.sender_info.clone());
+        assert!(followup.promoted.is_empty());
+        assert!(followup.discarded.is_empty());
+        assert_eq!(pool_snapshot(&narrowed), pool_snapshot(&full));
     }
 
     #[test]
