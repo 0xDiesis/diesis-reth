@@ -37,6 +37,6 @@ pub mod errors {
 // Account for spare buckets, alignment and the control bytes without depending on the
 // standard library's hash table layout.
 #[cfg(feature = "std")]
-fn estimated_hash_table_bytes<T>(capacity: usize) -> usize {
+const fn estimated_hash_table_bytes<T>(capacity: usize) -> usize {
     capacity * 2 * (size_of::<T>() + 1)
 }

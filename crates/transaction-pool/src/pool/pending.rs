@@ -1326,11 +1326,11 @@ mod tests {
         pool.assert_invariants();
     }
 
+    type PendingSnapshot =
+        (Vec<(TransactionId, TxHash, u64, Priority<u128>)>, Vec<TransactionId>, Vec<TransactionId>);
+
     /// Stored priorities, submission order and tracked per-sender entries, in id order.
-    fn pending_snapshot(
-        pool: &PendingPool<MockOrdering>,
-    ) -> (Vec<(TransactionId, TxHash, u64, Priority<u128>)>, Vec<TransactionId>, Vec<TransactionId>)
-    {
+    fn pending_snapshot(pool: &PendingPool<MockOrdering>) -> PendingSnapshot {
         let entries = |txs: &mut dyn Iterator<Item = &PendingTransaction<MockOrdering>>| {
             let mut ids = txs.map(|tx| *tx.transaction.id()).collect::<Vec<_>>();
             ids.sort_unstable();
