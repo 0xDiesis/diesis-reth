@@ -3,7 +3,10 @@
 use eyre::WrapErr;
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 use metrics_util::layers::{PrefixLayer, Stack};
-use std::sync::{atomic::AtomicBool, OnceLock};
+use std::{
+    env::VarError,
+    sync::{atomic::AtomicBool, OnceLock},
+};
 
 /// Installs the Prometheus recorder as the global recorder.
 ///
@@ -54,18 +57,17 @@ const DEFAULT_BUCKETS: &[f64] = &[
 /// `DIESIS_METRICS_HISTOGRAM_BUCKETS=true`, which renders fixed `_bucket` series instead.
 /// Both forms keep the `_sum` and `_count` series.
 pub fn default_prometheus_builder() -> eyre::Result<PrometheusBuilder> {
-    prometheus_builder(histogram_buckets_from_env(
-        std::env::var(HISTOGRAM_BUCKETS_ENV).ok().as_deref(),
-    )?)
+    prometheus_builder(histogram_buckets_from_env(std::env::var(HISTOGRAM_BUCKETS_ENV))?)
 }
 
-fn histogram_buckets_from_env(value: Option<&str>) -> eyre::Result<bool> {
-    match value {
-        None | Some("false") => Ok(false),
-        Some("true") => Ok(true),
-        Some(other) => {
+fn histogram_buckets_from_env(value: Result<String, VarError>) -> eyre::Result<bool> {
+    match value.as_deref() {
+        Err(VarError::NotPresent) | Ok("false") => Ok(false),
+        Ok("true") => Ok(true),
+        Ok(other) => {
             eyre::bail!("{HISTOGRAM_BUCKETS_ENV} must be `true` or `false`, got `{other}`")
         }
+        Err(error) => eyre::bail!("{HISTOGRAM_BUCKETS_ENV} must be `true` or `false`: {error}"),
     }
 }
 
@@ -230,11 +232,13 @@ mod tests {
 
     #[test]
     fn histogram_bucket_env_accepts_only_true_or_false() {
-        assert!(!histogram_buckets_from_env(None).unwrap());
-        assert!(!histogram_buckets_from_env(Some("false")).unwrap());
-        assert!(histogram_buckets_from_env(Some("true")).unwrap());
+        let parse = |value: &str| histogram_buckets_from_env(Ok(value.to_owned()));
+        assert!(!histogram_buckets_from_env(Err(VarError::NotPresent)).unwrap());
+        assert!(!parse("false").unwrap());
+        assert!(parse("true").unwrap());
         for value in ["", "1", "TRUE"] {
-            assert!(histogram_buckets_from_env(Some(value)).is_err());
+            assert!(parse(value).is_err());
         }
+        assert!(histogram_buckets_from_env(Err(VarError::NotUnicode("true".into()))).is_err());
     }
 }

@@ -20,13 +20,14 @@ use reth_metrics::metrics::Unit;
 use reth_tasks::TaskExecutor;
 use std::{
     convert::Infallible,
+    env::VarError,
     io::Write,
     net::SocketAddr,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower::Service;
 use tower_http::compression::Compression;
 
@@ -90,7 +91,7 @@ impl MetricServerConfig {
     fn response_cache_ttl(&self) -> eyre::Result<Duration> {
         match self.response_cache_ttl {
             Some(ttl) => Ok(ttl),
-            None => cache_ttl_from_env(std::env::var(METRICS_CACHE_MS_ENV).ok().as_deref()),
+            None => cache_ttl_from_env(std::env::var(METRICS_CACHE_MS_ENV)),
         }
     }
 
@@ -219,6 +220,7 @@ impl MetricServer {
                 let executor = executor.clone();
                 let cache = cache.clone();
                 async move {
+                    let slot = req.extensions().get::<CollectionSlot>().cloned();
                     let gzip = accepts_gzip(req.headers());
                     let response = handle_request(
                         req.uri().path(),
@@ -228,6 +230,7 @@ impl MetricServer {
                         &pprof_dump_dir,
                         &cache,
                         gzip,
+                        slot,
                     )
                     .await;
                     Ok::<_, Infallible>(response)
@@ -236,7 +239,7 @@ impl MetricServer {
 
             let service = Compression::new(service).gzip(true).no_br().no_deflate().no_zstd();
             let requests = requests.clone();
-            let service = tower::service_fn(move |req| {
+            let service = tower::service_fn(move |mut req: Request<_>| {
                 let mut service = service.clone();
                 let executor = compression_executor.clone();
                 let permit = requests.clone().try_acquire_owned();
@@ -247,6 +250,13 @@ impl MetricServer {
                             "Metrics collection is busy. Try again later.",
                         ))
                     };
+                    // Collection shares the slot, so a disconnect cannot free it early.
+                    let permit: CollectionSlot = Arc::new(permit);
+                    req.extensions_mut().insert(permit.clone());
+                    // Decide the encoding once. The handler and the compression layer both see
+                    // the normalized header, so they cannot disagree.
+                    let encoding = if accepts_gzip(req.headers()) { "gzip" } else { "identity" };
+                    req.headers_mut().insert(ACCEPT_ENCODING, HeaderValue::from_static(encoding));
                     let response = service.call(req).await?;
                     // CompressionBody performs CPU work when polled. Fully collect it on a
                     // blocking worker so Hyper only polls the completed bytes on Tokio workers.
@@ -451,6 +461,10 @@ fn describe_io_stats() {
 #[cfg(not(target_os = "linux"))]
 const fn describe_io_stats() {}
 
+/// Concurrency slot shared between a request and the blocking work it starts.
+type CollectionSlot = Arc<OwnedSemaphorePermit>;
+
+#[expect(clippy::too_many_arguments)]
 async fn handle_request<F: Hook>(
     path: &str,
     hook: Arc<F>,
@@ -459,6 +473,7 @@ async fn handle_request<F: Hook>(
     pprof_dump_dir: &PathBuf,
     cache: &MetricsResponseCache,
     gzip: bool,
+    slot: Option<CollectionSlot>,
 ) -> Response<Full<Bytes>> {
     match path {
         "/debug/pprof/heap" => handle_pprof_heap(pprof_dump_dir),
@@ -466,6 +481,8 @@ async fn handle_request<F: Hook>(
         _ => {
             let metrics_handle = handle.handle().clone();
             let render = move || {
+                // Keep the concurrency slot until collection ends, even without a client.
+                let _slot = slot;
                 hook();
                 metrics_handle.render()
             };
@@ -502,19 +519,33 @@ async fn handle_request<F: Hook>(
 #[derive(Debug)]
 struct MetricsResponseCache {
     ttl: Duration,
-    rendered: tokio::sync::Mutex<Option<RenderedMetrics>>,
+    /// The lock is the in-flight slot: the blocking worker that renders or compresses owns it, so
+    /// a disconnecting client cannot let another scrape start duplicate work.
+    rendered: Arc<tokio::sync::Mutex<Option<RenderedMetrics>>>,
 }
 
 #[derive(Debug)]
 struct RenderedMetrics {
     started: Instant,
+    finished: Instant,
     text: Bytes,
     gzip: Option<Bytes>,
 }
 
+impl RenderedMetrics {
+    /// Returns the body in the requested encoding if it is already available.
+    fn body(&self, gzip: bool) -> Option<(Bytes, bool)> {
+        if gzip {
+            self.gzip.clone().map(|body| (body, true))
+        } else {
+            Some((self.text.clone(), false))
+        }
+    }
+}
+
 impl MetricsResponseCache {
-    const fn new(ttl: Duration) -> Self {
-        Self { ttl, rendered: tokio::sync::Mutex::const_new(None) }
+    fn new(ttl: Duration) -> Self {
+        Self { ttl, rendered: Default::default() }
     }
 
     /// Returns the cached body, rendering it first when it is older than the lifetime. The
@@ -525,25 +556,32 @@ impl MetricsResponseCache {
         render: impl FnOnce() -> String + Send + 'static,
         gzip: bool,
     ) -> Result<(Bytes, bool), tokio::task::JoinError> {
-        let mut rendered = self.rendered.lock().await;
-        let rendered = match &mut *rendered {
-            Some(current) if current.started.elapsed() < self.ttl => current,
-            slot => {
-                // Age the entry from the start of collection so values are never older than
-                // the lifetime plus one render.
-                let started = Instant::now();
-                let text = Bytes::from(executor.spawn_blocking(render).await?);
-                slot.insert(RenderedMetrics { started, text, gzip: None })
-            }
-        };
-        if !gzip {
-            return Ok((rendered.text.clone(), false))
+        let requested = Instant::now();
+        let mut rendered = self.rendered.clone().lock_owned().await;
+        // Age the entry from the start of collection so values are never older than the lifetime
+        // plus one render. A render that ended while this scrape waited is always shared, even
+        // when it took longer than the lifetime.
+        let stale = rendered.as_ref().is_none_or(|current| {
+            current.started.elapsed() >= self.ttl && current.finished < requested
+        });
+        if !stale && let Some(body) = rendered.as_ref().and_then(|current| current.body(gzip)) {
+            return Ok(body)
         }
-        if rendered.gzip.is_none() {
-            let text = rendered.text.clone();
-            rendered.gzip = Some(executor.spawn_blocking(move || gzip_bytes(&text)).await?);
-        }
-        Ok((rendered.gzip.clone().expect("gzip body was just stored"), true))
+        executor
+            .spawn_blocking(move || {
+                if stale {
+                    let started = Instant::now();
+                    let text = Bytes::from(render());
+                    let finished = Instant::now();
+                    *rendered = Some(RenderedMetrics { started, finished, text, gzip: None });
+                }
+                let current = rendered.as_mut().expect("body is rendered");
+                if gzip && current.gzip.is_none() {
+                    current.gzip = Some(gzip_bytes(&current.text));
+                }
+                current.body(gzip).expect("requested encoding was just stored")
+            })
+            .await
     }
 }
 
@@ -556,36 +594,64 @@ fn gzip_bytes(text: &[u8]) -> Bytes {
     Bytes::from(encoder.finish().expect("writing to a Vec cannot fail"))
 }
 
-/// Whether the request accepts a gzip response, honoring `q=0` refusals.
+/// Whether to answer with gzip, based on `Accept-Encoding` as described by RFC 9110 section 12.5.3.
+///
+/// Gzip is used when the client accepts it and does not rank `identity` above it. Every other
+/// response is sent uncompressed, including when the client refuses both.
 fn accepts_gzip(headers: &HeaderMap) -> bool {
-    let (mut gzip, mut wildcard) = (None, None);
-    for value in headers.get_all(ACCEPT_ENCODING) {
-        let Ok(value) = value.to_str() else { continue };
-        for item in value.split(',') {
-            let mut parts = item.split(';');
-            let coding = parts.next().unwrap_or_default().trim();
-            let accepted = parts
-                .find_map(|param| param.trim().strip_prefix("q="))
-                .map_or(Some(true), |q| q.trim().parse::<f32>().ok().map(|q| q > 0.0))
-                .unwrap_or(false);
-            if coding.eq_ignore_ascii_case("gzip") {
-                gzip = Some(accepted);
-            } else if coding == "*" {
-                wildcard = Some(accepted);
-            }
+    let (mut gzip, mut identity, mut wildcard) = (None, None, None);
+    for item in headers
+        .get_all(ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+    {
+        let mut params = item.split(';');
+        let coding = params.next().unwrap_or_default().trim();
+        let weight = params
+            .filter_map(|param| param.split_once('='))
+            .find(|(name, _)| name.trim().eq_ignore_ascii_case("q"))
+            .map_or(Some(1_000), |(_, weight)| parse_weight(weight.trim()));
+        if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+            // A malformed weight is not permission to compress.
+            gzip = Some(weight.unwrap_or(0));
+        } else if coding.eq_ignore_ascii_case("identity") {
+            identity = weight.or(identity);
+        } else if coding == "*" {
+            wildcard = weight.or(wildcard);
         }
     }
-    gzip.or(wildcard).unwrap_or(false)
+    // The wildcard covers every coding that is not listed. Identity has no rank unless the client
+    // mentions it.
+    let gzip = gzip.or(wildcard).unwrap_or(0);
+    gzip > 0 && identity.or(wildcard).is_none_or(|identity| gzip >= identity)
 }
 
-fn cache_ttl_from_env(value: Option<&str>) -> eyre::Result<Duration> {
+/// Parses an RFC 9110 `qvalue` into thousandths.
+fn parse_weight(weight: &str) -> Option<u16> {
+    let (whole, fraction) = weight.split_once('.').unwrap_or((weight, ""));
+    if fraction.len() > 3 || !fraction.bytes().all(|digit| digit.is_ascii_digit()) {
+        return None
+    }
+    let fraction = format!("{fraction:0<3}").parse::<u16>().ok()?;
+    match whole {
+        "0" => Some(fraction),
+        "1" if fraction == 0 => Some(1_000),
+        _ => None,
+    }
+}
+
+fn cache_ttl_from_env(value: Result<String, VarError>) -> eyre::Result<Duration> {
     match value {
-        None => Ok(DEFAULT_METRICS_CACHE_TTL),
-        Some(value) => value.parse().map(Duration::from_millis).map_err(|_| {
+        Err(VarError::NotPresent) => Ok(DEFAULT_METRICS_CACHE_TTL),
+        Ok(value) => value.parse().map(Duration::from_millis).map_err(|_| {
             eyre::eyre!(
                 "{METRICS_CACHE_MS_ENV} must be a whole number of milliseconds, got `{value}`"
             )
         }),
+        Err(error) => {
+            eyre::bail!("{METRICS_CACHE_MS_ENV} must be a whole number of milliseconds: {error}")
+        }
     }
 }
 
@@ -791,6 +857,9 @@ mod tests {
             ("gzip", true),
             ("br, gzip;q=0.5", true),
             ("gzip;q=0", false),
+            ("gzip;Q=0", false),
+            ("gzip; q=0.0", false),
+            ("gzip; Q=0.5", true),
             ("identity", false),
             ("br", false),
         ] {
@@ -926,7 +995,9 @@ mod tests {
             .build()
             .unwrap();
         let mut scrapes = tokio::task::JoinSet::new();
-        for accept_encoding in ["gzip", "identity", "br, gzip;q=0.5", "gzip;q=0"] {
+        for (accept_encoding, gzip) in
+            [("gzip", true), ("identity", false), ("br, gzip;Q=0.5", true), ("gzip;Q=0", false)]
+        {
             let client = client.clone();
             let url = url.clone();
             scrapes.spawn(async move {
@@ -935,23 +1006,28 @@ mod tests {
                 assert_eq!(response.status(), StatusCode::OK);
                 assert_eq!(response.headers()[CONTENT_TYPE], "text/plain");
                 assert_eq!(response.headers()[VARY], "accept-encoding");
-                let gzip = response.headers().get(CONTENT_ENCODING).is_some();
+                assert_eq!(
+                    response.headers().contains_key(CONTENT_ENCODING),
+                    gzip,
+                    "Accept-Encoding: {accept_encoding}"
+                );
                 let bytes = response.bytes().await.unwrap();
                 if gzip {
                     let mut decoded = String::new();
                     GzDecoder::new(bytes.as_ref()).read_to_string(&mut decoded).unwrap();
-                    (accept_encoding, gzip, decoded)
+                    decoded
                 } else {
-                    (accept_encoding, gzip, String::from_utf8(bytes.to_vec()).unwrap())
+                    String::from_utf8(bytes.to_vec()).unwrap()
                 }
             });
         }
         let mut bodies = Vec::new();
         while let Some(result) = scrapes.join_next().await {
-            let (accept_encoding, gzip, body) = result.unwrap();
-            assert_eq!(gzip, !accept_encoding.ends_with("q=0") && accept_encoding != "identity");
-            bodies.push(body);
+            bodies.push(result.unwrap());
         }
+        let refused = client.get(&url).header(ACCEPT_ENCODING, "* ; Q=0").send().await.unwrap();
+        assert_eq!(refused.status(), StatusCode::OK);
+        assert!(!refused.headers().contains_key(CONTENT_ENCODING));
         assert_eq!(collections.load(Ordering::SeqCst), 1);
         assert!(bodies[0].contains("test_cached_metrics_collection 1"), "{}", bodies[0]);
         assert!(bodies.iter().all(|body| *body == bodies[0]));
@@ -959,30 +1035,198 @@ mod tests {
         drop(runtime);
     }
 
+    /// Dropping a scrape while its collector runs must not let the next one collect again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn canceled_scrape_keeps_its_collection_in_flight() {
+        let runtime = Runtime::test();
+        let cache = Arc::new(MetricsResponseCache::new(Duration::from_secs(60)));
+        let renders = Arc::new(AtomicUsize::new(0));
+        let slots = Arc::new(Semaphore::new(1));
+        let slot = Arc::new(slots.clone().try_acquire_owned().unwrap());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let (release, wait_for_release) = mpsc::channel::<()>();
+
+        let canceled = tokio::spawn({
+            let (cache, runtime) = (cache.clone(), runtime.clone());
+            let (renders, started) = (renders.clone(), started.clone());
+            async move {
+                let render = move || {
+                    let _slot = slot;
+                    renders.fetch_add(1, Ordering::SeqCst);
+                    started.notify_one();
+                    let _ = wait_for_release.recv_timeout(Duration::from_secs(10));
+                    "first".to_owned()
+                };
+                cache.body(&runtime, render, true).await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), started.notified()).await.unwrap();
+        canceled.abort();
+        assert!(canceled.await.unwrap_err().is_cancelled());
+        assert_eq!(slots.available_permits(), 0, "the running collector keeps its slot");
+
+        let mut second = tokio::spawn({
+            let renders = renders.clone();
+            async move {
+                let render = move || {
+                    renders.fetch_add(1, Ordering::SeqCst);
+                    "second".to_owned()
+                };
+                cache.body(&runtime, render, false).await
+            }
+        });
+        tokio::time::timeout(Duration::from_millis(200), &mut second)
+            .await
+            .expect_err("the second scrape waits for the running collector");
+        drop(release);
+        let (body, gzipped) = second.await.unwrap().unwrap();
+        assert_eq!((body.as_ref(), gzipped), (b"first".as_slice(), false));
+        assert_eq!(renders.load(Ordering::SeqCst), 1);
+        assert_eq!(slots.available_permits(), 1);
+    }
+
+    /// The same guarantee through HTTP, where the client closes its connection mid-render.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn disconnected_client_does_not_start_a_second_collection() {
+        install_prometheus_recorder();
+        let runtime = Runtime::test();
+        let config = MetricServerConfig::new(
+            get_random_available_addr(),
+            VersionInfo {
+                version: "test",
+                build_timestamp: "test",
+                cargo_features: "test",
+                git_sha: "test",
+                target_triple: "test",
+                build_profile: "test",
+            },
+            ChainSpecInfo { name: "test".to_string() },
+            runtime.clone(),
+            Hooks::builder().build(),
+            std::env::temp_dir(),
+        )
+        .with_response_cache_ttl(Duration::from_secs(60));
+        let collections = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let (release, wait_for_release) = mpsc::channel::<()>();
+        let wait_for_release = Mutex::new(wait_for_release);
+        let hook = {
+            let (collections, started) = (collections.clone(), started.clone());
+            Arc::new(move || {
+                collections.fetch_add(1, Ordering::SeqCst);
+                started.notify_one();
+                let _ = wait_for_release.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            })
+        };
+        let addr = get_random_available_addr();
+        MetricServer::new(config)
+            .start_endpoint(addr, hook, runtime.clone(), std::env::temp_dir())
+            .await
+            .unwrap();
+
+        let url = format!("http://{addr}");
+        let canceled = tokio::spawn(Client::new().get(&url).send());
+        tokio::time::timeout(Duration::from_secs(10), started.notified()).await.unwrap();
+        canceled.abort();
+        assert!(canceled.await.unwrap_err().is_cancelled());
+
+        let mut second = tokio::spawn(Client::new().get(&url).send());
+        tokio::time::timeout(Duration::from_millis(300), &mut second)
+            .await
+            .expect_err("the second scrape waits for the running collector");
+        drop(release);
+        let response =
+            tokio::time::timeout(Duration::from_secs(10), second).await.unwrap().unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(collections.load(Ordering::SeqCst), 1);
+
+        drop(runtime);
+    }
+
+    /// Scrapes that waited for a render longer than the lifetime share it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn slow_collection_is_shared_by_waiting_scrapes() {
+        let runtime = Runtime::test();
+        let cache = Arc::new(MetricsResponseCache::new(Duration::from_millis(1)));
+        let renders = Arc::new(AtomicUsize::new(0));
+        let scrape = || {
+            let (cache, runtime, renders) = (cache.clone(), runtime.clone(), renders.clone());
+            async move {
+                let render = move || {
+                    let render = renders.fetch_add(1, Ordering::SeqCst) + 1;
+                    std::thread::sleep(Duration::from_millis(200));
+                    render.to_string()
+                };
+                cache.body(&runtime, render, false).await.unwrap().0
+            }
+        };
+        let bodies = <[Bytes; 3]>::from(tokio::join!(scrape(), scrape(), scrape()));
+        assert!(bodies.iter().all(|body| body.as_ref() == b"1"));
+
+        // A scrape that arrives after the lifetime collects again.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(scrape().await.as_ref(), b"2");
+    }
+
     #[test]
     fn accept_encoding_honors_quality_values() {
-        let accepts = |value: &str| {
+        let accepts = |values: &[&str]| {
             let mut headers = HeaderMap::new();
-            headers.insert(ACCEPT_ENCODING, HeaderValue::from_str(value).unwrap());
+            for value in values {
+                headers.append(ACCEPT_ENCODING, HeaderValue::from_str(value).unwrap());
+            }
             accepts_gzip(&headers)
         };
-        assert!(accepts("gzip"));
-        assert!(accepts("br, GZIP;q=0.5"));
-        assert!(accepts("*"));
-        assert!(!accepts("gzip;q=0"));
-        assert!(!accepts("gzip;q=0.0, *"));
-        assert!(!accepts("identity"));
-        assert!(!accepts("br"));
-        assert!(!accepts_gzip(&HeaderMap::new()));
+        assert!(!accepts(&[]));
+        for (value, expected) in [
+            ("gzip", true),
+            ("x-gzip", true),
+            ("br, GZIP;q=0.5", true),
+            ("gzip; Q=0.5", true),
+            ("gzip ; q=0.001", true),
+            ("gzip;q=1.000", true),
+            ("*", true),
+            ("gzip;level=1;q=0.5", true),
+            // Refusals.
+            ("gzip;q=0", false),
+            ("gzip;Q=0", false),
+            ("gzip; q=0.0", false),
+            ("gzip\t;\tQ=0.000", false),
+            ("gzip;level=1;Q=0", false),
+            ("gzip;q=0.0, *", false),
+            ("identity", false),
+            ("br", false),
+            ("", false),
+            // Malformed weights are not permission to compress.
+            ("gzip;q=", false),
+            ("gzip;q=2", false),
+            ("gzip;q=1.001", false),
+            ("gzip;q=0.0001", false),
+            ("gzip;q=-1", false),
+            // The client ranks identity above gzip.
+            ("identity, gzip;q=0.5", false),
+            ("gzip;q=0.5, *", false),
+            // The wildcard covers unlisted codings.
+            ("* ; Q=0", false),
+            ("gzip;q=0, identity;q=0", false),
+            ("identity, *;q=0", false),
+            ("gzip, *;q=0", true),
+        ] {
+            assert_eq!(accepts(&[value]), expected, "Accept-Encoding: {value}");
+        }
+        assert!(!accepts(&["br", "gzip;Q=0"]));
+        assert!(accepts(&["br", "gzip"]));
     }
 
     #[test]
     fn cache_lifetime_env_is_whole_milliseconds() {
-        assert_eq!(cache_ttl_from_env(None).unwrap(), Duration::from_secs(2));
-        assert_eq!(cache_ttl_from_env(Some("0")).unwrap(), Duration::ZERO);
-        assert_eq!(cache_ttl_from_env(Some("250")).unwrap(), Duration::from_millis(250));
-        assert!(cache_ttl_from_env(Some("1.5")).is_err());
-        assert!(cache_ttl_from_env(Some("")).is_err());
+        let parse = |value: &str| cache_ttl_from_env(Ok(value.to_owned()));
+        assert_eq!(cache_ttl_from_env(Err(VarError::NotPresent)).unwrap(), Duration::from_secs(2));
+        assert_eq!(parse("0").unwrap(), Duration::ZERO);
+        assert_eq!(parse("250").unwrap(), Duration::from_millis(250));
+        assert!(parse("1.5").is_err());
+        assert!(parse("").is_err());
+        assert!(cache_ttl_from_env(Err(VarError::NotUnicode("250".into()))).is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]
