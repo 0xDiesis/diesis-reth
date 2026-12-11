@@ -216,8 +216,6 @@ struct ArenaSparseSubtrie {
     num_leaves: u64,
     /// Number of dirty (modified since last hash) leaves in this subtrie.
     num_dirty_leaves: u64,
-    /// Position of this subtrie's node index in its owning arena's subtrie list.
-    arena_position: usize,
 }
 
 impl ArenaSparseSubtrie {
@@ -239,7 +237,6 @@ impl ArenaSparseSubtrie {
             required_proofs: Vec::new(),
             num_leaves: 0,
             num_dirty_leaves: 0,
-            arena_position: 0,
         })
     }
 

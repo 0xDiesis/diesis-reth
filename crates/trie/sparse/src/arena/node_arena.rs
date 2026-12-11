@@ -59,37 +59,35 @@ impl NodeArena {
     /// Replaces an occupied node and returns the previous occupant.
     pub(super) fn replace(&mut self, idx: Index, node: ArenaSparseNode) -> ArenaSparseNode {
         let old = mem::replace(self.occupied_mut(idx), node);
-        self.record_removal(&old);
+        self.record_removal(idx, &old);
         self.record_insertion(idx);
         old
     }
 
     fn record_insertion(&mut self, idx: Index) {
-        match &mut self.nodes[idx.get()] {
+        match &self.nodes[idx.get()] {
             ArenaSparseNode::Leaf { value, .. } => {
                 self.leaf_value_capacity_bytes += value.capacity();
             }
-            ArenaSparseNode::Subtrie(subtrie) => {
-                subtrie.arena_position = self.subtrie_indices.len();
-                self.subtrie_indices.push(idx);
-            }
+            ArenaSparseNode::Subtrie(_) => self.subtrie_indices.push(idx),
             _ => {}
         }
     }
 
-    fn record_removal(&mut self, node: &ArenaSparseNode) {
+    fn record_removal(&mut self, idx: Index, node: &ArenaSparseNode) {
         match node {
             ArenaSparseNode::Leaf { value, .. } => {
                 self.leaf_value_capacity_bytes -= value.capacity();
             }
-            ArenaSparseNode::Subtrie(subtrie) => {
-                let position = subtrie.arena_position;
+            ArenaSparseNode::Subtrie(_) => {
+                // The upper arena holds at most one subtrie per two-nibble prefix, so a scan is
+                // cheap and leaves the subtries themselves untouched.
+                let position = self
+                    .subtrie_indices
+                    .iter()
+                    .position(|&tracked| tracked == idx)
+                    .expect("subtrie slot must be tracked");
                 self.subtrie_indices.swap_remove(position);
-                if let Some(&moved) = self.subtrie_indices.get(position) {
-                    self.subtrie_mut(moved)
-                        .expect("tracked slot must hold a subtrie")
-                        .arena_position = position;
-                }
             }
             _ => {}
         }
@@ -181,7 +179,7 @@ impl NodeArena {
     pub(super) fn drain_node(&mut self, idx: Index) -> ArenaSparseNode {
         let node = mem::replace(&mut self.nodes[idx.get()], ArenaSparseNode::Free);
         assert!(!matches!(node, ArenaSparseNode::Free), "drained a free arena slot");
-        self.record_removal(&node);
+        self.record_removal(idx, &node);
         node
     }
 
@@ -192,7 +190,7 @@ impl NodeArena {
             return None;
         }
         let node = mem::replace(slot, ArenaSparseNode::Free);
-        self.record_removal(&node);
+        self.record_removal(idx, &node);
         self.free.push(idx);
         Some(node)
     }
