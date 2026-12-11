@@ -8,10 +8,10 @@ use reth_exex::{
     ExExContext, ExExHandle, ExExManager, ExExManagerHandle, ExExNotificationSource, ExExWalMode,
     Wal, DEFAULT_EXEX_MANAGER_CAPACITY, DEFAULT_WAL_BLOCKS_WARNING,
 };
-use reth_node_api::{FullNodeComponents, NodeTypes, PrimitivesTy};
+use reth_node_api::{FullNodeComponents, NodePrimitives, NodeTypes, PrimitivesTy};
 use reth_provider::CanonStateSubscriptions;
 use reth_tracing::tracing::{debug, info, warn};
-use std::{fmt, fmt::Debug};
+use std::{env::VarError, fmt, fmt::Debug, path::Path};
 use tracing::Instrument;
 
 use crate::{common::WithConfigs, exex::BoxedLaunchExEx};
@@ -29,7 +29,7 @@ pub struct ExExLauncher<Node: FullNodeComponents> {
     wal_blocks_warning: usize,
     /// The max notification buffer capacity for the ExEx manager.
     capacity: usize,
-    /// Whether the ExEx manager writes notifications to its WAL.
+    /// Whether notifications are written to the ExEx WAL.
     wal_mode: ExExWalMode,
 }
 
@@ -52,7 +52,9 @@ impl<Node: FullNodeComponents> ExExLauncher<Node> {
         }
     }
 
-    /// Sets whether the [`ExExManager`] writes notifications to its WAL.
+    /// Sets whether notifications are written to the ExEx WAL.
+    ///
+    /// See [`ExExWalMode::Disabled`] for the recovery trade-off.
     ///
     /// `DIESIS_EXEX_WAL_DISABLED=true|false` overrides this setting at launch.
     pub const fn with_wal_mode(mut self, mode: ExExWalMode) -> Self {
@@ -99,25 +101,16 @@ impl<Node: FullNodeComponents> ExExLauncher<Node> {
             return Ok(None)
         }
 
-        let wal_mode =
-            wal_mode_from_env(std::env::var(EXEX_WAL_DISABLED_ENV).ok().as_deref(), wal_mode)?;
-        info!(target: "reth::cli", ?wal_mode, "Loading ExEx Write-Ahead Log...");
-        let exex_wal = Wal::new(
-            config_container
+        let wal_mode = wal_mode_from_env(std::env::var(EXEX_WAL_DISABLED_ENV), wal_mode)?;
+        let exex_wal = open_wal(
+            wal_mode,
+            &config_container
                 .config
                 .datadir
                 .clone()
                 .resolve_datadir(config_container.config.chain.chain())
                 .exex_wal(),
         )?;
-
-        if !wal_mode.is_enabled() && exex_wal.num_blocks() > 0 {
-            warn!(
-                target: "reth::cli",
-                blocks = exex_wal.num_blocks(),
-                "ExEx WAL is disabled but holds notifications from an earlier run; they will not be finalized"
-            );
-        }
 
         let mut exex_handles = Vec::with_capacity(extensions.len());
         let mut exexes = Vec::with_capacity(extensions.len());
@@ -179,8 +172,7 @@ impl<Node: FullNodeComponents> ExExLauncher<Node> {
             exex_wal,
             components.provider().finalized_block_stream(),
         )
-        .with_wal_blocks_warning(wal_blocks_warning)
-        .with_wal_mode(wal_mode);
+        .with_wal_blocks_warning(wal_blocks_warning);
         let exex_manager_handle = exex_manager.handle();
         components.task_executor().spawn_critical_task("exex manager", async move {
             exex_manager.await.expect("exex manager crashed");
@@ -219,15 +211,46 @@ impl<Node: FullNodeComponents> Debug for ExExLauncher<Node> {
     }
 }
 
+/// Opens the WAL in `directory`, or returns an inert one when it is disabled.
+///
+/// A disabled WAL leaves files from an earlier run in place without opening them, so a corrupt or
+/// outdated file cannot stop the launch or reach an ExEx.
+fn open_wal<N: NodePrimitives>(mode: ExExWalMode, directory: &Path) -> eyre::Result<Wal<N>> {
+    if mode.is_enabled() {
+        info!(target: "reth::cli", "Loading ExEx Write-Ahead Log...");
+        return Ok(Wal::new(directory)?)
+    }
+    match Wal::<N>::count_files(directory) {
+        Ok(0) => info!(target: "reth::cli", "ExEx WAL is disabled"),
+        Ok(files) => warn!(
+            target: "reth::cli",
+            files,
+            ?directory,
+            "ExEx WAL is disabled; files from an earlier run are kept but will not be read or finalized"
+        ),
+        Err(error) => warn!(
+            target: "reth::cli",
+            %error,
+            ?directory,
+            "ExEx WAL is disabled; could not check for files from an earlier run"
+        ),
+    }
+    Ok(Wal::disabled())
+}
+
 /// Resolves the WAL mode from the strict `true`/`false` value of [`EXEX_WAL_DISABLED_ENV`].
-fn wal_mode_from_env(value: Option<&str>, configured: ExExWalMode) -> eyre::Result<ExExWalMode> {
-    match value {
-        None => Ok(configured),
-        Some("true") => Ok(ExExWalMode::Disabled),
-        Some("false") => Ok(ExExWalMode::Enabled),
-        Some(other) => {
+fn wal_mode_from_env(
+    value: Result<String, VarError>,
+    configured: ExExWalMode,
+) -> eyre::Result<ExExWalMode> {
+    match value.as_deref() {
+        Err(VarError::NotPresent) => Ok(configured),
+        Ok("true") => Ok(ExExWalMode::Disabled),
+        Ok("false") => Ok(ExExWalMode::Enabled),
+        Ok(other) => {
             eyre::bail!("{EXEX_WAL_DISABLED_ENV} must be `true` or `false`, got `{other}`")
         }
+        Err(error) => eyre::bail!("{EXEX_WAL_DISABLED_ENV} must be `true` or `false`: {error}"),
     }
 }
 
@@ -237,18 +260,43 @@ mod tests {
 
     #[test]
     fn wal_mode_env_accepts_only_true_or_false() {
-        assert_eq!(wal_mode_from_env(None, ExExWalMode::Enabled).unwrap(), ExExWalMode::Enabled);
-        assert_eq!(wal_mode_from_env(None, ExExWalMode::Disabled).unwrap(), ExExWalMode::Disabled);
-        assert_eq!(
-            wal_mode_from_env(Some("true"), ExExWalMode::Enabled).unwrap(),
-            ExExWalMode::Disabled
-        );
-        assert_eq!(
-            wal_mode_from_env(Some("false"), ExExWalMode::Disabled).unwrap(),
-            ExExWalMode::Enabled
-        );
-        for value in ["", "1", "TRUE", "yes"] {
-            assert!(wal_mode_from_env(Some(value), ExExWalMode::Enabled).is_err());
+        let parse = |value: &str, configured| wal_mode_from_env(Ok(value.to_owned()), configured);
+        for configured in [ExExWalMode::Enabled, ExExWalMode::Disabled] {
+            let unset = wal_mode_from_env(Err(VarError::NotPresent), configured);
+            assert_eq!(unset.unwrap(), configured);
+            assert_eq!(parse("true", configured).unwrap(), ExExWalMode::Disabled);
+            assert_eq!(parse("false", configured).unwrap(), ExExWalMode::Enabled);
+            for value in ["", "1", "TRUE", "yes"] {
+                assert!(parse(value, configured).is_err());
+            }
+            assert!(
+                wal_mode_from_env(Err(VarError::NotUnicode("true".into())), configured).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_wal_ignores_and_keeps_files_from_an_earlier_run() {
+        let datadir = tempfile::tempdir().unwrap();
+        let directory = datadir.path().join("wal");
+
+        // A disabled WAL does not create its directory.
+        let wal: Wal = open_wal(ExExWalMode::Disabled, &directory).unwrap();
+        assert!(!wal.is_enabled());
+        assert!(!directory.exists());
+
+        let corrupt = [(directory.join("0.wal"), "corrupt"), (directory.join("x.wal"), "name")];
+        std::fs::create_dir(&directory).unwrap();
+        for (path, contents) in &corrupt {
+            std::fs::write(path, contents).unwrap();
+        }
+        let enabled: eyre::Result<Wal> = open_wal(ExExWalMode::Enabled, &directory);
+        assert!(enabled.is_err());
+        let wal: Wal = open_wal(ExExWalMode::Disabled, &directory).unwrap();
+        assert_eq!(wal.num_blocks(), 0);
+        assert!(wal.iter_notifications().unwrap().next().is_none());
+        for (path, contents) in &corrupt {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), *contents);
         }
     }
 }

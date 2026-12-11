@@ -895,6 +895,59 @@ mod tests {
         Ok(())
     }
 
+    /// A WAL file retained for a non-canonical ExEx head must not produce a revert when the WAL is
+    /// disabled.
+    #[tokio::test]
+    async fn disabled_wal_does_not_revert_from_retained_files() -> eyre::Result<()> {
+        let mut rng = generators::rng();
+        let provider_factory = create_test_provider_factory();
+        let genesis_hash = init_genesis(&provider_factory)?;
+        let provider = BlockchainProvider::new(provider_factory)?;
+        let mut block = || {
+            random_block(
+                &mut rng,
+                1,
+                BlockParams { parent: Some(genesis_hash), tx_count: Some(0), ..Default::default() },
+            )
+            .try_recover()
+        };
+        let (node_head_block, exex_head_block) = (block()?, block()?);
+        let provider_rw = provider.database_provider_rw()?;
+        provider_rw.insert_block(&node_head_block)?;
+        provider_rw.commit()?;
+
+        let temp_dir = tempfile::tempdir()?;
+        let retained = Wal::new(temp_dir.path())?;
+        retained.commit(&ExExNotification::ChainCommitted {
+            new: Arc::new(Chain::new(
+                vec![exex_head_block.clone()],
+                Default::default(),
+                BTreeMap::new(),
+            )),
+        })?;
+
+        let disabled = Wal::disabled();
+        for (wal, reverts) in [(&retained, true), (&disabled, false)] {
+            let (_notifications_tx, notifications_rx) = mpsc::channel(1);
+            let mut notifications = ExExNotificationsWithoutHead::new(
+                node_head_block.num_hash(),
+                provider.clone(),
+                EthEvmConfig::mainnet(),
+                notifications_rx,
+                wal.handle(),
+            )
+            .with_head(ExExHead { block: exex_head_block.num_hash() });
+            let first = notifications.next().await.expect("head check yields an item");
+            if reverts {
+                assert!(matches!(first?, ExExNotification::ChainReverted { .. }));
+            } else {
+                assert!(first.unwrap_err().to_string().contains("Could not find notification"));
+            }
+        }
+        assert_eq!(<Wal>::count_files(temp_dir.path())?, 1);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_notifications_ahead_of_head() -> eyre::Result<()> {
         reth_tracing::init_test_tracing();

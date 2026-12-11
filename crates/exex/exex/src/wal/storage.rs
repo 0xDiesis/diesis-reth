@@ -68,6 +68,20 @@ where
         }
     }
 
+    /// Counts the WAL files in `directory` without opening them. A missing directory has none.
+    pub(super) fn count_files(directory: &Path) -> std::io::Result<usize> {
+        let entries = match std::fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(err),
+        };
+        let mut files = 0;
+        for entry in entries {
+            files += usize::from(entry?.path().extension() == Some(FILE_EXTENSION.as_ref()));
+        }
+        Ok(files)
+    }
+
     /// Returns the file IDs in the storage in ascending order.
     pub(super) fn file_ids(&self) -> WalResult<Vec<u32>> {
         let mut file_ids = Vec::new();

@@ -248,8 +248,6 @@ pub struct ExExManager<P, N: NodePrimitives> {
 
     /// Write-Ahead Log for the [`ExExNotification`]s.
     wal: Wal<N>,
-    /// Whether blockchain tree notifications are committed to and finalized in the WAL.
-    wal_mode: ExExWalMode,
     /// A stream of finalized headers.
     finalized_header_stream: ForkChoiceStream<SealedHeader<N::BlockHeader>>,
     /// The threshold for the number of blocks in the WAL before emitting a warning.
@@ -261,19 +259,19 @@ pub struct ExExManager<P, N: NodePrimitives> {
     metrics: ExExManagerMetrics,
 }
 
-/// Whether the [`ExExManager`] writes blockchain tree notifications to its WAL.
+/// Whether blockchain tree notifications are written to the ExEx WAL.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ExExWalMode {
     /// Commit each blockchain tree notification before delivery and finalize the WAL as ExExes
     /// report finished heights.
     #[default]
     Enabled,
-    /// Deliver notifications without writing them to the WAL.
+    /// Deliver notifications without a WAL, using [`Wal::disabled`].
     ///
     /// This removes a serialization and an `fsync` per block. Installed ExExes must reconcile
     /// their own state on restart: the WAL cannot replay notifications or supply reverted
     /// blocks when an ExEx head is not canonical. Files written by an earlier enabled run are
-    /// left in place and are no longer finalized.
+    /// left in place and are neither read nor finalized.
     Disabled,
 }
 
@@ -335,7 +333,6 @@ where
             finished_height: finished_height_tx,
 
             wal,
-            wal_mode: ExExWalMode::Enabled,
             finalized_header_stream,
             wal_blocks_warning: DEFAULT_WAL_BLOCKS_WARNING,
 
@@ -363,14 +360,6 @@ where
     /// a value 6x higher than the default.
     pub const fn with_wal_blocks_warning(mut self, threshold: usize) -> Self {
         self.wal_blocks_warning = threshold;
-        self
-    }
-
-    /// Sets whether blockchain tree notifications are written to the WAL.
-    ///
-    /// See [`ExExWalMode::Disabled`] for the recovery trade-off.
-    pub const fn with_wal_mode(mut self, mode: ExExWalMode) -> Self {
-        self.wal_mode = mode;
         self
     }
 
@@ -509,7 +498,7 @@ where
             last_finalized_header = finalized_header;
         }
         if let Some(header) = last_finalized_header &&
-            this.wal_mode.is_enabled()
+            this.wal.is_enabled()
         {
             this.finalize_wal(header)?;
         }
@@ -525,7 +514,7 @@ where
                 // Commit to WAL only notifications from blockchain tree. Pipeline notifications
                 // always contain only finalized blocks.
                 match source {
-                    ExExNotificationSource::BlockchainTree if !this.wal_mode.is_enabled() => {
+                    ExExNotificationSource::BlockchainTree if !this.wal.is_enabled() => {
                         debug!(target: "exex::manager", ?committed_tip, ?reverted_tip, "WAL is disabled, skipping WAL commit");
                     }
                     ExExNotificationSource::BlockchainTree => {
@@ -1480,9 +1469,7 @@ mod tests {
         provider_rw.commit().unwrap();
         let provider = BlockchainProvider::new(provider_factory).unwrap();
 
-        let temp_dir = tempfile::tempdir().unwrap();
-        let wal = Wal::new(temp_dir.path()).unwrap();
-        let wal_files = || std::fs::read_dir(temp_dir.path()).unwrap().count();
+        let wal = Wal::disabled();
         let (exex_handle, events_tx, mut notifications) = ExExHandle::new(
             "test_exex".to_string(),
             Default::default(),
@@ -1500,8 +1487,7 @@ mod tests {
             2,
             wal,
             ForkChoiceStream::new(rx),
-        )
-        .with_wal_mode(ExExWalMode::Disabled));
+        ));
         let finished_height = exex_manager.handle().finished_height();
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
 
@@ -1517,7 +1503,6 @@ mod tests {
 
         assert_eq!(exex_manager.wal.num_blocks(), 0);
         assert_eq!(exex_manager.wal.iter_notifications()?.next().transpose()?, None);
-        assert_eq!(wal_files(), 0);
         Ok(())
     }
 

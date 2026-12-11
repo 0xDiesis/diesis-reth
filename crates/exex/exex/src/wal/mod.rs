@@ -35,6 +35,8 @@ use tracing::{debug, instrument};
 /// 1. On every new canonical chain notification, call [`Wal::commit`].
 /// 2. When the chain is finalized, call [`Wal::finalize`] to prevent the infinite growth of the
 ///    WAL.
+///
+/// [`Wal::disabled`] creates an inert WAL with the same interface that never touches the disk.
 #[derive(Debug, Clone)]
 pub struct Wal<N: NodePrimitives = EthPrimitives> {
     inner: Arc<WalInner<N>>,
@@ -47,6 +49,30 @@ where
     /// Creates a new instance of [`Wal`].
     pub fn new(directory: impl AsRef<Path>) -> WalResult<Self> {
         Ok(Self { inner: Arc::new(WalInner::new(directory)?) })
+    }
+
+    /// Creates an inert WAL that has no storage.
+    ///
+    /// Commits and finalization do nothing, and its handles never find a notification.
+    pub fn disabled() -> Self {
+        Self {
+            inner: Arc::new(WalInner {
+                next_file_id: AtomicU32::new(0),
+                storage: None,
+                block_cache: RwLock::new(BlockCache::default()),
+                metrics: Metrics::default(),
+            }),
+        }
+    }
+
+    /// Returns whether the WAL stores notifications, as opposed to [`Self::disabled`].
+    pub fn is_enabled(&self) -> bool {
+        self.inner.storage.is_some()
+    }
+
+    /// Counts the WAL files in `directory` without opening them. A missing directory has none.
+    pub fn count_files(directory: impl AsRef<Path>) -> std::io::Result<usize> {
+        Storage::<N>::count_files(directory.as_ref())
     }
 
     /// Returns a read-only handle to the WAL.
@@ -84,8 +110,8 @@ where
 #[derive(Debug)]
 struct WalInner<N: NodePrimitives> {
     next_file_id: AtomicU32,
-    /// The underlying WAL storage backed by a file.
-    storage: Storage<N>,
+    /// The underlying WAL storage backed by a file, or `None` when the WAL is disabled.
+    storage: Option<Storage<N>>,
     /// WAL block cache. See [`cache::BlockCache`] docs for more details.
     block_cache: RwLock<BlockCache>,
     metrics: Metrics,
@@ -98,7 +124,7 @@ where
     fn new(directory: impl AsRef<Path>) -> WalResult<Self> {
         let wal = Self {
             next_file_id: AtomicU32::new(0),
-            storage: Storage::new(directory)?,
+            storage: Some(Storage::new(directory)?),
             block_cache: RwLock::new(BlockCache::default()),
             metrics: Metrics::default(),
         };
@@ -113,14 +139,15 @@ where
     /// Fills the block cache with the notifications from the storage.
     #[instrument(skip(self))]
     fn fill_block_cache(&self) -> WalResult<()> {
-        let file_ids = self.storage.file_ids()?;
+        let Some(storage) = &self.storage else { return Ok(()) };
+        let file_ids = storage.file_ids()?;
         let Some(last_file_id) = file_ids.last() else { return Ok(()) };
         self.next_file_id.store(last_file_id + 1, Ordering::Relaxed);
 
         let mut block_cache = self.block_cache.write();
         let mut notifications_size = 0;
 
-        for entry in self.storage.iter_notifications(file_ids) {
+        for entry in storage.iter_notifications(file_ids) {
             let (file_id, size, notification) = entry?;
 
             notifications_size += size;
@@ -149,10 +176,11 @@ where
         committed_block_range = ?notification.committed_chain().as_ref().map(|chain| chain.range())
     ))]
     fn commit(&self, notification: &ExExNotification<N>) -> WalResult<()> {
+        let Some(storage) = &self.storage else { return Ok(()) };
         let mut block_cache = self.block_cache.write();
 
         let file_id = self.next_file_id.fetch_add(1, Ordering::Relaxed);
-        let size = self.storage.write_notification(file_id, notification)?;
+        let size = storage.write_notification(file_id, notification)?;
 
         debug!(target: "exex::wal", ?file_id, "Inserting notification blocks into the block cache");
         block_cache.insert_notification_blocks_with_file_id(file_id, notification);
@@ -164,6 +192,7 @@ where
 
     #[instrument(skip(self))]
     fn finalize(&self, to_block: BlockNumHash) -> WalResult<()> {
+        let Some(storage) = &self.storage else { return Ok(()) };
         let mut block_cache = self.block_cache.write();
         let file_ids = block_cache.remove_before(to_block.number);
 
@@ -173,7 +202,7 @@ where
             return Ok(())
         }
 
-        let (removed_notifications, removed_size) = self.storage.remove_notifications(file_ids)?;
+        let (removed_notifications, removed_size) = storage.remove_notifications(file_ids)?;
         debug!(target: "exex::wal", ?removed_notifications, ?removed_size, "Storage was finalized");
 
         self.update_metrics(&block_cache, -(removed_size as i64));
@@ -199,9 +228,8 @@ where
     fn iter_notifications(
         &self,
     ) -> WalResult<Box<dyn Iterator<Item = WalResult<ExExNotification<N>>> + '_>> {
-        Ok(Box::new(
-            self.storage.iter_notifications(self.storage.file_ids()?).map(|entry| Ok(entry?.2)),
-        ))
+        let Some(storage) = &self.storage else { return Ok(Box::new(std::iter::empty())) };
+        Ok(Box::new(storage.iter_notifications(storage.file_ids()?).map(|entry| Ok(entry?.2))))
     }
 }
 
@@ -220,15 +248,13 @@ where
         &self,
         block_hash: &B256,
     ) -> WalResult<Option<ExExNotification<N>>> {
+        let Some(storage) = &self.wal.storage else { return Ok(None) };
         let Some(file_id) = self.wal.block_cache().get_file_id_by_committed_block_hash(block_hash)
         else {
             return Ok(None)
         };
 
-        self.wal
-            .storage
-            .read_notification(file_id)
-            .map(|entry| entry.map(|(notification, _)| notification))
+        storage.read_notification(file_id).map(|entry| entry.map(|(notification, _)| notification))
     }
 }
 
@@ -246,11 +272,15 @@ mod tests {
     use std::{collections::BTreeMap, sync::Arc};
 
     fn read_notifications(wal: &Wal) -> WalResult<Vec<ExExNotification>> {
-        wal.inner
-            .storage
-            .iter_notifications(wal.inner.storage.file_ids()?)
+        let storage = wal.inner.storage.as_ref().expect("test WAL has storage");
+        storage
+            .iter_notifications(storage.file_ids()?)
             .map(|entry| entry.map(|(_, _, n)| n))
             .collect()
+    }
+
+    fn file_ids(wal: &Wal) -> WalResult<Vec<u32>> {
+        wal.inner.storage.as_ref().expect("test WAL has storage").file_ids()
     }
 
     fn sort_committed_blocks(
@@ -545,18 +575,18 @@ mod tests {
         wal.commit(&revert_to_two)?;
         wal.commit(&commit_two)?;
         wal.commit(&commit_to_five)?;
-        assert_eq!(wal.inner.storage.file_ids()?, vec![0, 1, 2, 3]);
+        assert_eq!(file_ids(&wal)?, vec![0, 1, 2, 3]);
 
         // File 2 has a lower maximum block than the surrounding notifications, so finalizing it
         // leaves a gap in the file ID sequence.
         wal.finalize((blocks[2].number, blocks[2].hash()).into())?;
-        assert_eq!(wal.inner.storage.file_ids()?, vec![0, 1, 3]);
+        assert_eq!(file_ids(&wal)?, vec![0, 1, 3]);
 
         let wal = Wal::<EthPrimitives>::new(&temp_dir)?;
         assert_eq!(read_notifications(&wal)?, vec![commit_to_four, revert_to_two, commit_to_five]);
 
         wal.commit(&commit_two)?;
-        assert_eq!(wal.inner.storage.file_ids()?, vec![0, 1, 3, 4]);
+        assert_eq!(file_ids(&wal)?, vec![0, 1, 3, 4]);
 
         Ok(())
     }
