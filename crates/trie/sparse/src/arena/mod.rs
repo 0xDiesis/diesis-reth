@@ -3122,8 +3122,11 @@ mod tests {
         assert!(updates.is_empty());
     }
 
-    fn revealed_trie(keys: &[B256]) -> ArenaParallelSparseTrie {
-        let mut trie = ArenaParallelSparseTrie::default();
+    fn revealed_trie(
+        keys: &[B256],
+        thresholds: ArenaParallelismThresholds,
+    ) -> ArenaParallelSparseTrie {
+        let mut trie = ArenaParallelSparseTrie::default().with_parallelism_thresholds(thresholds);
         trie.set_root(TrieNodeV2::EmptyRoot, None, true).unwrap();
         let leaves = keys.iter().map(|key| (*key, key[..8].to_vec())).collect::<Vec<_>>();
         apply_leaf_updates(&mut trie, &leaves);
@@ -3135,7 +3138,7 @@ mod tests {
     #[test]
     fn cloned_trie_shares_untouched_subtries() {
         let keys = (0..2_048_u64).map(|i| keccak256(i.to_be_bytes())).collect::<Vec<_>>();
-        let mut parent = revealed_trie(&keys);
+        let mut parent = revealed_trie(&keys, ArenaParallelismThresholds::default());
         let parent_root = parent.root(epoch(1));
         let parent_ptrs = subtrie_ptrs(&parent);
         assert!(parent_ptrs.len() > 200);
@@ -3164,9 +3167,72 @@ mod tests {
 
     #[test]
     fn shared_subtries_match_deep_clones_across_blocks() {
-        let mut rng = rand::rngs::StdRng::seed_from_u64(11);
-        let mut keys = (0..1_024_u64).map(|i| keccak256(i.to_be_bytes())).collect::<Vec<_>>();
-        let mut parent = revealed_trie(&keys);
+        assert_shared_subtries_match_deep_clones(11, 1_024, ArenaParallelismThresholds::default());
+    }
+
+    #[test]
+    fn shared_subtries_match_deep_clones_on_parallel_paths() {
+        let parallel = ArenaParallelismThresholds {
+            min_dirty_leaves: 1,
+            min_revealed_nodes: 1,
+            min_updates: 1,
+            min_leaves_for_prune: 1,
+        };
+        assert_shared_subtries_match_deep_clones(12, 1_024, parallel);
+    }
+
+    #[test]
+    fn shared_subtries_match_deep_clones_while_subtries_empty() {
+        assert_shared_subtries_match_deep_clones(13, 48, ArenaParallelismThresholds::default());
+    }
+
+    #[test]
+    fn collapse_unwraps_shared_sibling_subtrie() {
+        let key = |hex: &str| {
+            let mut bytes = [0x11; 32];
+            bytes[..hex.len() / 2].copy_from_slice(&alloy_primitives::hex::decode(hex).unwrap());
+            B256::from(bytes)
+        };
+        // Branch 0x1 holds subtries 0x12 and 0x13; other first nibbles keep the root a branch.
+        let kept = [key("12aa"), key("12bb"), key("5100"), key("9200")];
+        let removed = [key("13aa"), key("13bb")];
+        let mut parent = revealed_trie(
+            &kept.iter().chain(&removed).copied().collect::<Vec<_>>(),
+            ArenaParallelismThresholds::default(),
+        );
+        let parent_root = parent.root(epoch(1));
+        let sibling = Nibbles::from_nibbles([0x1, 0x2]);
+        assert!(subtrie_ptrs(&parent).contains_key(&sibling));
+
+        let mut shared = parent.clone();
+        let mut reference = unshared(&parent);
+        let removals = removed.iter().map(|key| (*key, Vec::new())).collect::<Vec<_>>();
+        apply_leaf_updates(&mut shared, &removals);
+        apply_leaf_updates(&mut reference, &removals);
+        assert!(!subtrie_ptrs(&shared).contains_key(&sibling));
+        assert_eq!(shared.root(epoch(2)), reference.root(epoch(2)));
+        assert_eq!(shared.root(epoch(2)), revealed_trie(&kept, Default::default()).root(epoch(1)));
+        assert_eq!(shared.take_updates(), reference.take_updates());
+        for key in kept.iter().chain(&removed) {
+            let path = Nibbles::unpack(key);
+            assert_eq!(shared.get_leaf_value(&path), reference.get_leaf_value(&path));
+        }
+        // Collapsing branch 0x1 shortens the shared sibling's path, which copies it first, so
+        // the parent keeps its own sibling subtrie.
+        assert_eq!(parent.root(epoch(2)), parent_root);
+        assert!(subtrie_ptrs(&parent).contains_key(&sibling));
+    }
+
+    /// Applies random blocks to a shared clone of each parent and to a deep clone, and checks
+    /// both give the same roots, updates and leaves while the parent is mutated and dropped.
+    fn assert_shared_subtries_match_deep_clones(
+        seed: u64,
+        initial_keys: u64,
+        thresholds: ArenaParallelismThresholds,
+    ) {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+        let mut keys = (0..initial_keys).map(|i| keccak256(i.to_be_bytes())).collect::<Vec<_>>();
+        let mut parent = revealed_trie(&keys, thresholds);
         for block in 0..24_u64 {
             let parent_root = parent.root(epoch(block + 1));
             let mut shared = parent.clone();
