@@ -1486,6 +1486,72 @@ fn execution_test_chain_spec() -> Arc<ChainSpec> {
     )
 }
 
+#[test]
+fn block_senders_are_recovered_through_the_shared_cache() {
+    use alloy_consensus::{
+        transaction::{SignerRecoverable, TxHashRef},
+        TxLegacy,
+    };
+    use alloy_primitives::Signature;
+    use reth_ethereum_primitives::{Transaction, TransactionSigned};
+    use reth_evm::{
+        ConvertTx, ExecutableTxParts, ExecutableTxTuple, RecoveredTx, SenderRecoveryCache,
+    };
+
+    let chain_spec = execution_test_chain_spec();
+    let tree_harness = ValidatorTestHarness::new(Arc::clone(&chain_spec));
+    let provider = create_test_provider_factory_with_chain_spec(Arc::clone(&chain_spec));
+    insert_genesis(&provider, Arc::clone(&chain_spec)).expect("insert empty genesis state");
+    let genesis_block =
+        SealedBlock::<Block>::seal_parts(chain_spec.genesis_header().clone(), BlockBody::default());
+    let provider_rw = provider.provider_rw().expect("open test provider for genesis block");
+    provider_rw
+        .insert_block(&RecoveredBlock::new_sealed(genesis_block, Vec::new()))
+        .expect("insert genesis block");
+    provider_rw.commit().expect("commit genesis block");
+    let provider = BlockchainProvider::new(provider).expect("open blockchain provider");
+    let signed = |nonce| {
+        TransactionSigned::new_unhashed(
+            Transaction::Legacy(TxLegacy { nonce, ..Default::default() }),
+            Signature::test_signature(),
+        )
+    };
+    let (cached, uncached) = (signed(0), signed(1));
+    let cache = SenderRecoveryCache::new(4);
+    // Stands in for a sender recovered at ingress: it can only be returned by a cache hit.
+    let cached_sender = Address::repeat_byte(0xaa);
+    cache.recover_with(&cached, |_| Ok(cached_sender)).unwrap();
+
+    let validator = BasicEngineValidator::new(
+        provider,
+        Arc::new(EthBeaconConsensus::new(Arc::clone(&chain_spec))),
+        EthEvmConfig::new(chain_spec),
+        MockEngineValidator::default(),
+        TreeConfig::default(),
+        Box::new(NoopInvalidBlockHook::default()),
+        tree_harness.harness.tree.state.tree_state.overlay_manager.clone(),
+        reth_tasks::Runtime::test(),
+    )
+    .with_sender_recovery_cache(cache.clone());
+    let block = SealedBlock::<Block>::seal_slow(Block {
+        header: Header::default(),
+        body: BlockBody {
+            transactions: vec![cached.clone(), uncached.clone()],
+            ..Default::default()
+        },
+    });
+    let input = BlockOrPayload::<EthEngineTypes>::Block(block.into());
+    let (transactions, convert) = validator.tx_iterator_for(&input).unwrap().into_parts();
+    let signers: Vec<_> = transactions
+        .into_iter()
+        .map(|raw| *convert.convert(raw).unwrap().into_parts().1.signer())
+        .collect();
+
+    let recovered = uncached.recover_signer().unwrap();
+    assert_eq!(signers, [cached_sender, recovered]);
+    assert_eq!(cache.get(uncached.tx_hash()), Some(recovered));
+}
+
 fn validate_block_with_real_provider(
     chain_spec: Arc<ChainSpec>,
     consensus: Arc<dyn FullConsensus<EthPrimitives>>,

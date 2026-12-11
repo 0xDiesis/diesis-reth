@@ -138,7 +138,8 @@ use reth_errors::{BlockExecutionError, BlockValidationError, ProviderResult};
 use reth_evm::{
     database::StateProviderDatabase, precompile_cache::PrecompileCacheMap, BlockExecutor,
     BlockExecutorFactory, BlockExecutorFor, BlockTransactionResult, ConfigureEvm, Evm as _,
-    EvmEnvFor, EvmTypesFor, ExecutableTxFor, ExecutionCtxFor, OnStateHook, SpecFor,
+    EvmEnvFor, EvmTypesFor, ExecutableTxFor, ExecutionCtxFor, OnStateHook, SenderRecoveryCache,
+    SpecFor,
 };
 use reth_execution_cache::{CacheFillMode, CacheStats};
 use reth_execution_types::DecodedEvmBal;
@@ -299,6 +300,9 @@ where
     txpool_prewarm: Option<txpool_prewarm::Handle<Evm::Primitives, P, Evm>>,
     /// Scratch buffer reused for BAL hash encoding across validated blocks.
     bal_hash_buf: Vec<u8>,
+    /// Shared recovered-sender cache used for full blocks. Payloads recover through the EVM
+    /// configuration, which carries its own handle to the same cache.
+    sender_recovery_cache: Option<SenderRecoveryCache>,
 }
 
 impl<N, P, Evm, V> BasicEngineValidator<P, Evm, V>
@@ -355,7 +359,17 @@ where
             state_root_strategy: Arc::new(DefaultStateRootStrategy::default()),
             txpool_prewarm: None,
             bal_hash_buf: Vec::new(),
+            sender_recovery_cache: None,
         }
+    }
+
+    /// Recovers senders of full blocks through the shared cache.
+    ///
+    /// Only senders recovered from a successfully verified signature are cached, and cached
+    /// senders are returned only for the exact transaction hash.
+    pub fn with_sender_recovery_cache(mut self, cache: SenderRecoveryCache) -> Self {
+        self.sender_recovery_cache = Some(cache);
+        self
     }
 
     /// Sets the state-root strategy used by payload validation.
@@ -431,6 +445,7 @@ where
             BlockOrPayload::Block(block) => {
                 let txs = block.body().clone_transactions();
                 let evm_config = self.evm_config.clone();
+                let sender_recovery_cache = self.sender_recovery_cache.clone();
                 let convert = move |tx: N::SignedTx| {
                     use reth_errors::RethError;
                     use reth_primitives_traits::transaction::error::InvalidTransactionError;
@@ -438,7 +453,11 @@ where
                     if !evm_config.supports_transaction_type(tx.ty()) {
                         return Err(RethError::other(InvalidTransactionError::TxTypeNotSupported))
                     }
-                    let signer = tx.try_recover().map_err(RethError::other)?;
+                    let signer = match &sender_recovery_cache {
+                        Some(cache) => cache.recover(&tx),
+                        None => tx.try_recover(),
+                    }
+                    .map_err(RethError::other)?;
                     Ok(tx.with_signer(signer))
                 };
                 Either::Right((txs, convert))

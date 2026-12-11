@@ -1,41 +1,66 @@
-use alloc::{sync::Arc, vec::Vec};
-use alloy_primitives::{map::FbBuildHasher, Address, B256};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloy_primitives::{Address, B256};
+use core::{
+    cell::UnsafeCell,
+    hint::spin_loop,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use reth_primitives_traits::{
     transaction::{recover::recover_signers, signed::RecoveryError},
     SignedTransaction,
 };
 
-/// Number of entries retained in the default sender recovery cache: 131,072.
-const SENDER_RECOVERY_CACHE_CAPACITY: usize = 1 << 17;
+/// Number of entries retained in the default sender recovery cache: 524,288.
+const SENDER_RECOVERY_CACHE_CAPACITY: usize = 1 << 19;
+
+/// Entries per set. Keys that share a set evict each other only once all ways are full.
+const WAYS: usize = 4;
+
+/// Attempts to take a contended set lock before treating the access as a miss.
+const LOCK_ATTEMPTS: usize = 64;
 
 /// Shared cache of recovered transaction senders.
 ///
-/// This bounded, lock-free cache shares recovered senders across transaction ingress and payload
-/// execution. Repeated transactions reuse the recovered sender while still undergoing the
-/// validation required by each caller.
+/// This bounded, low-contention cache shares recovered senders across transaction ingress and
+/// payload execution. Repeated transactions reuse the recovered sender while still undergoing
+/// the validation required by each caller.
 ///
-/// The default cache retains up to 131,072 transaction hash-to-sender entries. Cloning the cache
-/// shares these entries rather than allocating another cache.
+/// The cache is 4-way set-associative. The default retains up to 524,288 transaction
+/// hash-to-sender entries in about 28 MiB. Cloning the cache shares these entries rather than
+/// allocating another cache.
 ///
 /// Cached senders are trusted without re-checking the signature, so only senders recovered from
-/// the transaction with the keyed hash are ever inserted.
+/// the transaction with the keyed hash are ever inserted, and a lookup returns a sender only
+/// when the full stored hash equals the requested hash.
 #[derive(Clone, Debug)]
 pub struct SenderRecoveryCache {
-    cache: Arc<fixed_cache::Cache<B256, Address, FbBuildHasher<32>, SenderRecoveryCacheConfig>>,
+    sets: Arc<[CacheSet]>,
 }
 
 impl SenderRecoveryCache {
-    /// Creates a sender recovery cache with the given capacity.
+    /// Creates a sender recovery cache that retains at least `capacity` entries.
     ///
-    /// The capacity must satisfy [`fixed_cache::Cache`] capacity requirements.
+    /// The capacity is rounded up to a power-of-two number of 4-entry sets.
     pub fn new(capacity: usize) -> Self {
-        Self { cache: Arc::new(fixed_cache::Cache::new(capacity, FbBuildHasher::<32>::default())) }
+        let sets = capacity.div_ceil(WAYS).max(1).next_power_of_two();
+        Self { sets: (0..sets).map(|_| CacheSet::default()).collect::<Box<[_]>>().into() }
+    }
+
+    /// Returns the number of entries the cache can retain.
+    pub fn capacity(&self) -> usize {
+        self.sets.len() * WAYS
     }
 
     /// Returns a cached sender for the transaction hash.
     #[inline]
     pub fn get(&self, tx_hash: &B256) -> Option<Address> {
-        self.cache.get(tx_hash)
+        self.set(tx_hash).with(|entries| {
+            entries
+                .slots
+                .iter()
+                .find(|slot| slot.live && slot.hash == *tx_hash)
+                .map(|slot| slot.sender)
+        })?
     }
 
     /// Returns the cached sender or recovers and caches it on a miss.
@@ -56,11 +81,13 @@ impl SenderRecoveryCache {
         transaction: &T,
         recover: impl FnOnce(&T) -> Result<Address, RecoveryError>,
     ) -> Result<Address, RecoveryError> {
-        self.cache.get_or_try_insert_with_ref(
-            transaction.tx_hash(),
-            |_| recover(transaction),
-            |hash| *hash,
-        )
+        let tx_hash = transaction.tx_hash();
+        if let Some(sender) = self.get(tx_hash) {
+            return Ok(sender)
+        }
+        let sender = recover(transaction)?;
+        self.insert(*tx_hash, sender);
+        Ok(sender)
     }
 
     /// Recovers the senders of the given transactions, in transaction order.
@@ -92,11 +119,25 @@ impl SenderRecoveryCache {
         let recovered =
             recover_signers(misses.iter().map(|&index| &transactions[index]).collect::<Vec<_>>())?;
         for (index, sender) in misses.into_iter().zip(recovered) {
-            self.cache.insert(*transactions[index].tx_hash(), sender);
+            self.insert(*transactions[index].tx_hash(), sender);
             senders[index] = sender;
         }
 
         Ok(senders)
+    }
+
+    /// Stores a sender recovered from the transaction with `tx_hash`.
+    ///
+    /// A contended set skips the insert; the next lookup recovers again.
+    fn insert(&self, tx_hash: B256, sender: Address) {
+        self.set(&tx_hash).with(|entries| entries.insert(tx_hash, sender));
+    }
+
+    #[inline]
+    fn set(&self, tx_hash: &B256) -> &CacheSet {
+        // Transaction hashes are uniformly distributed, so their low bytes select a set.
+        let index = u64::from_le_bytes(tx_hash.0[..8].try_into().expect("8-byte prefix"));
+        &self.sets[index as usize & (self.sets.len() - 1)]
     }
 }
 
@@ -106,10 +147,68 @@ impl Default for SenderRecoveryCache {
     }
 }
 
-struct SenderRecoveryCacheConfig;
+/// One set of the cache, guarded by a try-lock.
+#[derive(Debug, Default)]
+struct CacheSet {
+    locked: AtomicBool,
+    entries: UnsafeCell<SetEntries>,
+}
 
-impl fixed_cache::CacheConfig for SenderRecoveryCacheConfig {
-    const STATS: bool = false;
+// SAFETY: `entries` is only accessed through `CacheSet::with`, which holds `locked` exclusively
+// for the duration of the access, and the entries are plain `Copy` data.
+unsafe impl Sync for CacheSet {}
+
+impl CacheSet {
+    /// Runs `f` with exclusive access to the set, or returns `None` if the lock stays contended.
+    #[inline]
+    fn with<R>(&self, f: impl FnOnce(&mut SetEntries) -> R) -> Option<R> {
+        let mut attempts = 0;
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            attempts += 1;
+            if attempts == LOCK_ATTEMPTS {
+                return None
+            }
+            spin_loop();
+        }
+        // SAFETY: the successful compare-exchange above grants exclusive access until the
+        // release store below, and `f` cannot re-enter this set's lock without failing.
+        let result = f(unsafe { &mut *self.entries.get() });
+        self.locked.store(false, Ordering::Release);
+        Some(result)
+    }
+}
+
+#[derive(Debug, Default)]
+struct SetEntries {
+    slots: [Slot; WAYS],
+    /// Next way to replace once every way is live.
+    next_victim: u8,
+}
+
+impl SetEntries {
+    fn insert(&mut self, hash: B256, sender: Address) {
+        if let Some(slot) = self.slots.iter_mut().find(|slot| slot.live && slot.hash == hash) {
+            slot.sender = sender;
+            return
+        }
+        let way = self.slots.iter().position(|slot| !slot.live).unwrap_or_else(|| {
+            let way = self.next_victim as usize;
+            self.next_victim = ((way + 1) % WAYS) as u8;
+            way
+        });
+        self.slots[way] = Slot { hash, sender, live: true };
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Slot {
+    hash: B256,
+    sender: Address,
+    live: bool,
 }
 
 #[cfg(test)]
@@ -198,7 +297,7 @@ mod tests {
         // Stands in for a sender recovered by another component: it can only be returned if
         // the hit skipped signature recovery.
         let cached_sender = Address::repeat_byte(0xaa);
-        cache.cache.insert(*transactions[1].tx_hash(), cached_sender);
+        cache.insert(*transactions[1].tx_hash(), cached_sender);
 
         let senders = cache.recover_signers(&transactions).unwrap();
 
@@ -221,5 +320,73 @@ mod tests {
         assert!(cache.recover_signers(&[valid.clone(), invalid.clone()]).is_err());
         assert_eq!(cache.get(valid.tx_hash()), None);
         assert_eq!(cache.get(invalid.tx_hash()), None);
+    }
+
+    #[test]
+    fn capacity_rounds_up_to_whole_sets() {
+        assert_eq!(SenderRecoveryCache::new(0).capacity(), 4);
+        assert_eq!(SenderRecoveryCache::new(4).capacity(), 4);
+        assert_eq!(SenderRecoveryCache::new(5).capacity(), 8);
+        assert_eq!(SenderRecoveryCache::default().capacity(), 1 << 19);
+    }
+
+    #[test]
+    fn lookups_require_the_full_hash() {
+        let cache = SenderRecoveryCache::new(4);
+        let hash = B256::repeat_byte(0x11);
+        cache.insert(hash, Address::repeat_byte(0xaa));
+
+        // Same set and same leading bytes, different hash.
+        let mut alias = hash;
+        alias.0[31] ^= 1;
+        assert_eq!(cache.get(&hash), Some(Address::repeat_byte(0xaa)));
+        assert_eq!(cache.get(&alias), None);
+    }
+
+    #[test]
+    fn full_sets_replace_ways_in_turn() {
+        let cache = SenderRecoveryCache::new(4);
+        let hashes: Vec<_> = (0..6u8).map(B256::with_last_byte).collect();
+        for &hash in &hashes {
+            cache.insert(hash, Address::with_last_byte(hash.0[31]));
+        }
+        let retained: Vec<_> = hashes.iter().map(|hash| cache.get(hash).is_some()).collect();
+        assert_eq!(retained, [false, false, true, true, true, true]);
+    }
+
+    #[test]
+    fn retains_over_99_percent_of_64k_active_senders() {
+        let cache = SenderRecoveryCache::default();
+        let hashes: Vec<_> =
+            (0..65_536u64).map(|index| alloy_primitives::keccak256(index.to_be_bytes())).collect();
+        for hash in &hashes {
+            cache.insert(*hash, Address::from_slice(&hash[..20]));
+        }
+        let hits = hashes
+            .iter()
+            .filter(|hash| cache.get(hash) == Some(Address::from_slice(&hash[..20])))
+            .count();
+        assert!(hits * 1_000 > hashes.len() * 999, "hit rate {hits}/{}", hashes.len());
+    }
+
+    #[test]
+    fn concurrent_access_never_returns_another_sender() {
+        let cache = SenderRecoveryCache::new(64);
+        std::thread::scope(|scope| {
+            for thread in 0..4u64 {
+                let cache = cache.clone();
+                scope.spawn(move || {
+                    for index in 0..20_000u64 {
+                        let hash =
+                            alloy_primitives::keccak256((index % 512 + thread).to_be_bytes());
+                        let sender = Address::from_slice(&hash[..20]);
+                        cache.insert(hash, sender);
+                        if let Some(cached) = cache.get(&hash) {
+                            assert_eq!(cached, sender);
+                        }
+                    }
+                });
+            }
+        });
     }
 }

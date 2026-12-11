@@ -1617,6 +1617,9 @@ where
             validator = validator
                 .with_txpool_prewarming(txpool_prewarm::Source::new(ctx.node.pool().clone()));
         }
+        if let Some(cache) = ctx.sender_recovery_cache.clone() {
+            validator = validator.with_sender_recovery_cache(cache);
+        }
 
         Ok(validator)
     }

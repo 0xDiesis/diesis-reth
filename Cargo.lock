@@ -9237,7 +9237,6 @@ dependencies = [
  "alloy-rpc-types-debug",
  "auto_impl",
  "evm2",
- "fixed-cache",
  "futures-util",
  "metrics",
  "moka",
