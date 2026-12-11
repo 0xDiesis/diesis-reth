@@ -248,6 +248,11 @@ impl<T: ParkedOrd> ParkedPool<T> {
         self.by_id.contains_key(id)
     }
 
+    /// Returns `true` if the pool holds a transaction of the given sender.
+    pub(crate) fn contains_sender(&self, sender: SenderId) -> bool {
+        self.sender_transaction_count.contains_key(&sender)
+    }
+
     /// Retrieves a transaction with the given ID from the pool, if it exists.
     fn get(&self, id: &TransactionId) -> Option<&ParkedPoolTransaction<T>> {
         self.by_id.get(id)

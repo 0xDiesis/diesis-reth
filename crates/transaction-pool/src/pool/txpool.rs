@@ -873,7 +873,14 @@ impl<T: TransactionOrdering> TxPool<T> {
             .or_default()
             .update(on_chain_nonce, on_chain_balance);
 
-        match self.all_transactions.insert_tx(tx, on_chain_balance, on_chain_nonce) {
+        let sender_unparked = !self.queued_pool.contains_sender(tx.sender_id()) &&
+            !self.basefee_pool.contains_sender(tx.sender_id());
+        match self.all_transactions.insert_tx_with_tail_append(
+            tx,
+            on_chain_balance,
+            on_chain_nonce,
+            sender_unparked,
+        ) {
             Ok(InsertOk { transaction, move_to, replaced_tx, mut updates, state }) => {
                 // Interleave update processing and new-tx insertion so that live
                 // `BestTransactions` iterators always receive transactions in nonce order.
@@ -1535,6 +1542,9 @@ pub(crate) struct AllTransactions<T: PoolTransaction> {
     metrics: AllTransactionsMetrics,
     /// Sender-cost accounting and synchronous lifecycle observer.
     sender_cost_overlay: Arc<dyn SenderCostOverlay<T>>,
+    /// Number of inserts that took the tail-append path and were checked against the full walk.
+    #[cfg(test)]
+    tail_appends: usize,
 }
 
 impl<T: PoolTransaction> AllTransactions<T> {
@@ -2199,14 +2209,22 @@ impl<T: PoolTransaction> AllTransactions<T> {
     ///
     /// The replacement candidate must satisfy given price bump constraints: replacement candidate
     /// must not be underpriced
-    pub(crate) fn insert_tx(
+    ///
+    /// ## Tail appends
+    ///
+    /// `sender_unparked` reports that no transaction of the sender is in a parked sub-pool. A
+    /// transaction appended directly after the sender's pending tail then derives its state from
+    /// its ancestor instead of walking every earlier transaction of the sender.
+    pub(crate) fn insert_tx_with_tail_append(
         &mut self,
         transaction: ValidPoolTransaction<T>,
         on_chain_balance: U256,
         on_chain_nonce: u64,
+        sender_unparked: bool,
     ) -> InsertResult<T> {
         let hash = *transaction.hash();
-        let result = self.insert_tx_inner(transaction, on_chain_balance, on_chain_nonce);
+        let result =
+            self.insert_tx_inner(transaction, on_chain_balance, on_chain_nonce, sender_unparked);
         match &result {
             Ok(inserted) => {
                 if let Some((replaced, _)) = &inserted.replaced_tx {
@@ -2220,11 +2238,23 @@ impl<T: PoolTransaction> AllTransactions<T> {
         result
     }
 
+    /// Inserts a transaction without sub-pool information, which disables tail appends.
+    #[cfg(test)]
+    pub(crate) fn insert_tx(
+        &mut self,
+        transaction: ValidPoolTransaction<T>,
+        on_chain_balance: U256,
+        on_chain_nonce: u64,
+    ) -> InsertResult<T> {
+        self.insert_tx_with_tail_append(transaction, on_chain_balance, on_chain_nonce, false)
+    }
+
     fn insert_tx_inner(
         &mut self,
         transaction: ValidPoolTransaction<T>,
         on_chain_balance: U256,
         on_chain_nonce: u64,
+        sender_unparked: bool,
     ) -> InsertResult<T> {
         assert!(on_chain_nonce <= transaction.nonce(), "Invalid transaction");
 
@@ -2285,6 +2315,21 @@ impl<T: PoolTransaction> AllTransactions<T> {
             state.insert(TxState::ENOUGH_FEE_CAP_BLOCK);
         }
 
+        // A transaction appended directly after the sender's pending tail derives its state from
+        // its ancestor and skips the descendant walk below.
+        let tail_cumulative_cost = (sender_unparked && !transaction.is_eip4844())
+            .then(|| {
+                self.tail_append_cumulative_cost(&inserted_tx_id, on_chain_nonce, on_chain_balance)
+            })
+            .flatten();
+        if let Some(ancestor_cost) = tail_cumulative_cost {
+            state.insert(TxState::NO_NONCE_GAPS);
+            state.insert(TxState::NO_PARKED_ANCESTORS);
+            if ancestor_cost + transaction.cost().saturating_sub(cost_credit) <= on_chain_balance {
+                state.insert(TxState::ENOUGH_BALANCE);
+            }
+        }
+
         // placeholder for the replaced transaction, if any
         let mut replaced_tx = None;
 
@@ -2292,7 +2337,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
             transaction: Arc::clone(&transaction),
             subpool: state.into(),
             state,
-            cumulative_cost,
+            cumulative_cost: tail_cumulative_cost.unwrap_or(cumulative_cost),
             cost_credit,
         };
 
@@ -2343,10 +2388,19 @@ impl<T: PoolTransaction> AllTransactions<T> {
         // Take the scratch buffer only after all fallible checks so rejected inserts retain it.
         let mut updates = std::mem::take(&mut self.update_buffer);
 
+        // Test builds still run the walk after a tail append and check that it changes nothing.
+        #[cfg(test)]
+        let tail_append_snapshot = tail_cumulative_cost.map(|_| {
+            self.tail_appends += 1;
+            self.txs_iter(inserted_tx_id.sender)
+                .map(|(id, tx)| (*id, tx.state, tx.subpool, tx.cumulative_cost))
+                .collect::<Vec<_>>()
+        });
+
         // The next transaction of this sender
         let on_chain_id = TransactionId::new(transaction.sender_id(), on_chain_nonce);
         let pending_fees = self.pending_fees;
-        {
+        if tail_cumulative_cost.is_none() || cfg!(test) {
             // Tracks the next nonce we expect if the transactions are gapless
             let mut next_nonce = on_chain_id.nonce;
 
@@ -2413,12 +2467,63 @@ impl<T: PoolTransaction> AllTransactions<T> {
             }
         }
 
+        #[cfg(test)]
+        if let Some(snapshot) = tail_append_snapshot {
+            assert!(updates.is_empty(), "tail append must not move earlier transactions");
+            assert_eq!(
+                snapshot,
+                self.txs_iter(inserted_tx_id.sender)
+                    .map(|(id, tx)| (*id, tx.state, tx.subpool, tx.cumulative_cost))
+                    .collect::<Vec<_>>(),
+                "tail append must match the descendant walk"
+            );
+        }
+
         // If this wasn't a replacement transaction we need to update the counter.
         if replaced_tx.is_none() {
             self.tx_inc(inserted_tx_id.sender);
         }
 
         Ok(InsertOk { transaction, move_to: state.into(), state, replaced_tx, updates })
+    }
+
+    /// Returns the cumulative cost of the transaction with `id` when it is appended directly after
+    /// a pending tail and the descendant walk in [`Self::insert_tx_inner`] would leave every
+    /// earlier transaction of the sender unchanged.
+    ///
+    /// This holds for a sender without parked or blob transactions when no transaction of the
+    /// sender is at or above `id`, the sender's transactions form a gapless run from
+    /// `on_chain_nonce` whose first entry has zero cumulative cost, and the direct ancestor is
+    /// pending and affordable with `on_chain_balance`. Every earlier transaction is then pending,
+    /// cumulative costs only grow along the run, and pending transactions already satisfy the
+    /// pending fees.
+    ///
+    /// Must be called before the transaction is inserted.
+    fn tail_append_cumulative_cost(
+        &self,
+        id: &TransactionId,
+        on_chain_nonce: u64,
+        on_chain_balance: U256,
+    ) -> Option<U256> {
+        let ancestor_nonce = id.nonce.checked_sub(1).filter(|nonce| *nonce >= on_chain_nonce)?;
+        if self.txs.range(id..).next().is_some_and(|(next, _)| next.sender == id.sender) {
+            // replacement or gap fill
+            return None
+        }
+        let (first_id, first) = self.txs_iter(id.sender).next()?;
+        let run_len = id.nonce - on_chain_nonce;
+        if first_id.nonce != on_chain_nonce ||
+            !first.cumulative_cost.is_zero() ||
+            self.tx_counter.get(&id.sender).copied().unwrap_or_default() as u64 != run_len
+        {
+            return None
+        }
+        let ancestor = self.txs.get(&TransactionId::new(id.sender, ancestor_nonce))?;
+        if ancestor.subpool != SubPool::Pending || !ancestor.state.is_pending() {
+            return None
+        }
+        let cumulative_cost = ancestor.next_cumulative_cost();
+        (cumulative_cost <= on_chain_balance).then_some(cumulative_cost)
     }
 
     /// Number of transactions in the entire pool
@@ -2471,6 +2576,8 @@ impl<T: PoolTransaction> Default for AllTransactions<T> {
             update_buffer: Default::default(),
             metrics: Default::default(),
             sender_cost_overlay: Arc::new(NoopSenderCostOverlay),
+            #[cfg(test)]
+            tail_appends: 0,
         }
     }
 }
@@ -2638,6 +2745,7 @@ mod tests {
     };
     use alloy_consensus::{Transaction, TxType};
     use alloy_primitives::address;
+    use rand::{rngs::StdRng, Rng, SeedableRng};
     use std::{
         collections::HashSet,
         sync::{
@@ -5396,6 +5504,221 @@ mod tests {
         assert!(followup.promoted.is_empty());
         assert!(followup.discarded.is_empty());
         assert_eq!(pool_snapshot(&narrowed), pool_snapshot(&full));
+    }
+
+    /// Account state that the random-operation test treats as canonical for one sender.
+    struct SenderModel {
+        template: MockTransaction,
+        sender_id: Option<SenderId>,
+        state_nonce: u64,
+        balance: U256,
+    }
+
+    /// Drives sequential, gapped, replacement, failed and stale inserts mixed with removals,
+    /// canonical updates, fee moves and credit refreshes. Every tail append is checked against
+    /// the full descendant walk inside `insert_tx_inner`.
+    #[test]
+    fn tail_append_matches_descendant_walk_under_random_operations() {
+        const FEES: [u128; 4] = [60, 100, 150, 300];
+        const BASE_FEES: [u64; 4] = [50, 50, 120, 200];
+        let mut total_tail_appends = 0;
+        for seed in 0..16_u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let overlay = Arc::new(HashCreditOverlay::default());
+            // Without tracked nonces, inserts validated against a stale lower nonce can leave the
+            // pending sub-pool with a nonce hole, so only seeds that enforce them use stale nonces.
+            let enforce_tracked_nonce = seed % 2 == 1;
+            let config = PoolConfig::default().with_enforce_tracked_nonce(enforce_tracked_nonce);
+            let mut pool = TxPool::new_with_sender_cost_overlay(
+                MockOrdering::default(),
+                config,
+                overlay.clone(),
+            );
+            let mut factory = MockTransactionFactory::default();
+            let mut senders = (0..3)
+                .map(|_| SenderModel {
+                    template: MockTransaction::eip1559().with_gas_limit(21_000),
+                    sender_id: None,
+                    state_nonce: 0,
+                    balance: U256::from(rng.random_range(20_000_000..400_000_000_u64)),
+                })
+                .collect::<Vec<_>>();
+
+            for _ in 0..4_000 {
+                let sender = &mut senders[rng.random_range(0..3)];
+                let op = rng.random_range(0..100);
+                let fee = FEES[rng.random_range(0..FEES.len())];
+                // Validation results may carry a stale or newer view of the balance.
+                let balance = match rng.random_range(0..10) {
+                    0 => sender.balance / U256::from(2),
+                    1 => sender.balance * U256::from(2),
+                    _ => sender.balance,
+                };
+                let on_chain_nonce = if enforce_tracked_nonce && rng.random_bool(0.1) {
+                    sender.state_nonce.saturating_sub(1)
+                } else {
+                    sender.state_nonce
+                };
+                let pooled = |pool: &TxPool<MockOrdering>, sender: &SenderModel| {
+                    sender.sender_id.map_or_else(Vec::new, |id| {
+                        pool.all_transactions
+                            .txs_iter(id)
+                            .map(|(id, tx)| (id.nonce, tx.transaction.clone()))
+                            .collect::<Vec<_>>()
+                    })
+                };
+                match op {
+                    // Sequential and gapped inserts.
+                    0..62 => {
+                        let gap = if op >= 55 { rng.random_range(1..3) } else { 0 };
+                        // The lowest missing nonce, so gaps and removals get filled again.
+                        let mut nonce = sender.state_nonce;
+                        for (pooled_nonce, _) in pooled(&pool, sender) {
+                            if pooled_nonce == nonce {
+                                nonce += 1;
+                            }
+                        }
+                        let nonce = nonce + gap;
+                        let tx = sender
+                            .template
+                            .clone()
+                            .rng_hash()
+                            .with_nonce(nonce)
+                            .with_max_fee(fee)
+                            .with_priority_fee(fee)
+                            .with_value(U256::from(rng.random_range(0..1_000_u64)));
+                        let tx = factory.validated(tx);
+                        sender.sender_id = Some(tx.sender_id());
+                        if rng.random_bool(0.3) {
+                            overlay
+                                .credits
+                                .lock()
+                                .unwrap()
+                                .insert(*tx.hash(), *tx.cost() / U256::from(2));
+                        }
+                        let _ = pool.add_transaction(tx, balance, on_chain_nonce, None);
+                    }
+                    // Accepted and underpriced replacements.
+                    62..72 => {
+                        let txs = pooled(&pool, sender);
+                        if !txs.is_empty() {
+                            let (nonce, existing) = &txs[rng.random_range(0..txs.len())];
+                            let price = if op < 68 {
+                                existing.max_fee_per_gas() * 2
+                            } else {
+                                existing.max_fee_per_gas()
+                            };
+                            let tx = sender
+                                .template
+                                .clone()
+                                .rng_hash()
+                                .with_nonce(*nonce)
+                                .with_max_fee(price)
+                                .with_priority_fee(price);
+                            let _ = pool.add_transaction(
+                                factory.validated(tx),
+                                balance,
+                                on_chain_nonce.min(*nonce),
+                                None,
+                            );
+                        }
+                    }
+                    // Removals.
+                    72..78 => {
+                        let txs = pooled(&pool, sender);
+                        if !txs.is_empty() {
+                            let (_, tx) = &txs[rng.random_range(0..txs.len())];
+                            pool.remove_transaction_by_hash(tx.hash());
+                        }
+                    }
+                    // Canonical updates that mine a prefix and move balance and base fee.
+                    78..86 => {
+                        if let Some(sender_id) = sender.sender_id {
+                            let mined_count = rng.random_range(0..4);
+                            let mined = (sender.state_nonce..sender.state_nonce + mined_count)
+                                .filter_map(|nonce| {
+                                    pool.all_transactions
+                                        .txs
+                                        .get(&TransactionId::new(sender_id, nonce))
+                                        .map(|tx| *tx.transaction.hash())
+                                })
+                                .collect();
+                            sender.state_nonce += mined_count;
+                            sender.balance =
+                                U256::from(rng.random_range(20_000_000..400_000_000_u64));
+                            let mut block_info = pool.block_info();
+                            block_info.pending_basefee =
+                                BASE_FEES[rng.random_range(0..BASE_FEES.len())];
+                            let changed_senders = FxHashMap::from_iter([(
+                                sender_id,
+                                SenderInfo {
+                                    state_nonce: sender.state_nonce,
+                                    balance: sender.balance,
+                                },
+                            )]);
+                            pool.on_canonical_state_change(
+                                block_info,
+                                mined,
+                                changed_senders,
+                                PoolUpdateKind::Commit,
+                            );
+                        }
+                    }
+                    // Fee moves without account changes.
+                    86..92 => {
+                        let mut block_info = pool.block_info();
+                        block_info.pending_basefee =
+                            BASE_FEES[rng.random_range(0..BASE_FEES.len())];
+                        pool.set_block_info(block_info);
+                    }
+                    // Credit grants, cuts and revocations.
+                    _ => {
+                        let txs = pooled(&pool, sender);
+                        if !txs.is_empty() {
+                            let (_, tx) = &txs[rng.random_range(0..txs.len())];
+                            let credit = match rng.random_range(0..3) {
+                                0 => U256::ZERO,
+                                1 => *tx.cost() / U256::from(4),
+                                _ => *tx.cost(),
+                            };
+                            overlay.credits.lock().unwrap().insert(*tx.hash(), credit);
+                            pool.refresh_sender_cost_overlay();
+                        }
+                    }
+                }
+                pool.assert_invariants();
+            }
+            total_tail_appends += pool.all_transactions.tail_appends;
+        }
+        assert!(total_tail_appends > 1_500, "only {total_tail_appends} tail appends");
+    }
+
+    #[test]
+    fn tail_append_walks_sender_with_parked_transaction() {
+        let mut pool = TxPool::new(MockOrdering::default(), Default::default());
+        let mut factory = MockTransactionFactory::default();
+        let balance = U256::from(u64::MAX);
+        let tx = MockTransaction::eip1559().with_gas_limit(21_000).with_nonce(1);
+        let txs = [tx.clone(), tx.next(), tx.next().next()].map(|tx| factory.validated(tx));
+        for tx in &txs {
+            pool.add_transaction(tx.clone(), balance, 1, None).unwrap();
+        }
+        assert_eq!(pool.all_transactions.tail_appends, 2);
+
+        // A replacement validated against a stale nonce is parked as gapped while its pending
+        // descendant keeps its state.
+        let replacement =
+            factory.validated(txs[1].transaction.clone().rng_hash().inc_price_by(1_000));
+        pool.add_transaction(replacement.clone(), balance, 0, None).unwrap();
+        assert!(pool.queued_pool.contains(replacement.id()));
+        assert!(pool.pending_pool.contains(txs[2].id()));
+
+        // The parked replacement disables the tail append, and the walk re-evaluates it.
+        let tail = factory.validated(txs[2].transaction.next());
+        pool.add_transaction(tail.clone(), balance, 1, None).unwrap();
+        assert_eq!(pool.all_transactions.tail_appends, 2);
+        assert!(pool.pending_pool.contains(replacement.id()));
+        assert!(pool.pending_pool.contains(tail.id()));
     }
 
     #[test]
