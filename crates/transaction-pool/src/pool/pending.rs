@@ -8,6 +8,7 @@ use crate::{
     },
     Priority, SubPoolLimit, TransactionOrdering, ValidPoolTransaction,
 };
+use alloy_consensus::Transaction;
 use imbl::OrdMap;
 use rustc_hash::FxHashMap;
 use std::{cmp::Ordering, collections::hash_map::Entry, ops::Bound::Unbounded, sync::Arc};
@@ -280,7 +281,11 @@ impl<T: TransactionOrdering> PendingPool<T> {
 
     /// Tightens [`Self::priority_base_fee_limit`] for a priority computed at `base_fee`.
     fn track_priority_base_fee_limit(&mut self, transaction: &T::Transaction, base_fee: u64) {
-        let limit = self.ordering.base_fee_invariant_priority_limit(transaction);
+        let fee_cap = u64::try_from(transaction.max_fee_per_gas()).unwrap_or(u64::MAX);
+        let limit = self
+            .ordering
+            .base_fee_invariant_priority_limit(transaction)
+            .map(|limit| limit.min(fee_cap));
         self.priority_base_fee_limit = self
             .priority_base_fee_limit
             .zip(limit.filter(|limit| base_fee <= *limit))
@@ -1429,5 +1434,49 @@ mod tests {
             10,
         );
         assert_eq!(pool.priority_base_fee_limit, None);
+    }
+
+    #[derive(Debug, Default)]
+    struct ConstantOrdering;
+
+    impl TransactionOrdering for ConstantOrdering {
+        type PriorityValue = u64;
+        type Transaction = MockTransaction;
+
+        fn priority(
+            &self,
+            _transaction: &Self::Transaction,
+            _base_fee: u64,
+        ) -> Priority<Self::PriorityValue> {
+            Priority::Value(1)
+        }
+
+        fn base_fee_invariant_priority_limit(
+            &self,
+            _transaction: &Self::Transaction,
+        ) -> Option<u64> {
+            Some(u64::MAX)
+        }
+    }
+
+    #[test]
+    fn update_base_fee_clamps_custom_ordering_limit_to_fee_cap() {
+        let mut pool = PendingPool::new(ConstantOrdering);
+        let mut factory = MockTransactionFactory::default();
+        let tx = factory
+            .validated_arc(MockTransaction::eip1559().with_max_fee(100).with_priority_fee(30));
+        pool.add_transaction(tx.clone(), 10);
+        assert_eq!(pool.priority_base_fee_limit, Some(100));
+
+        // Up to the transaction's fee cap, priority is constant and the tx stays eligible.
+        assert!(pool.update_base_fee(100).is_empty());
+        assert_eq!(pool.len(), 1);
+
+        // Above the fee cap, the skip must not bypass eviction.
+        let removed = pool.update_base_fee(101);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(*removed[0].hash(), *tx.hash());
+        assert!(pool.is_empty());
+        pool.assert_invariants();
     }
 }

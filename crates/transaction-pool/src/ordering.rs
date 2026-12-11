@@ -60,10 +60,11 @@ pub trait TransactionOrdering: Debug + Send + Sync + 'static {
     /// Returns the highest base fee up to which [`Self::priority`] returns the same value for
     /// every base fee.
     ///
-    /// The pending pool keeps its stored priorities on a base fee increase when every pending
-    /// transaction's priority was computed, and the new base fee lies, at or below this value.
-    /// `None`, the default, means the priority may change with any base fee, so the pool
-    /// recomputes it on every base fee increase.
+    /// The pending pool clamps this limit to each transaction's fee cap (`max_fee_per_gas`) so
+    /// priced-out transactions are still evicted on base fee increases. It keeps its stored
+    /// priorities when every pending transaction's priority was computed, and the new base fee
+    /// lies, at or below the clamped limit. `None`, the default, means the priority may change
+    /// with any base fee, so the pool recomputes it on every base fee increase.
     fn base_fee_invariant_priority_limit(&self, _transaction: &Self::Transaction) -> Option<u64> {
         None
     }

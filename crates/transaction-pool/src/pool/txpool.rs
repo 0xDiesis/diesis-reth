@@ -38,7 +38,7 @@ use alloy_primitives::{
     TxHash, B256,
 };
 use reth_primitives_traits::transaction::error::InvalidTransactionError;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 #[cfg(test)]
 use std::collections::HashMap;
@@ -867,14 +867,16 @@ impl<T: TransactionOrdering> TxPool<T> {
         }
 
         // Update sender info with balance and nonce
+        let sender_id = tx.sender_id();
+        let prev_sender_info = self.all_transactions.sender_info.get(&sender_id).cloned();
         self.all_transactions
             .sender_info
-            .entry(tx.sender_id())
+            .entry(sender_id)
             .or_default()
             .update(on_chain_nonce, on_chain_balance);
 
-        let sender_unparked = !self.queued_pool.contains_sender(tx.sender_id()) &&
-            !self.basefee_pool.contains_sender(tx.sender_id());
+        let sender_unparked = !self.queued_pool.contains_sender(sender_id) &&
+            !self.basefee_pool.contains_sender(sender_id);
         match self.all_transactions.insert_tx_with_tail_append(
             tx,
             on_chain_balance,
@@ -882,6 +884,7 @@ impl<T: TransactionOrdering> TxPool<T> {
             sender_unparked,
         ) {
             Ok(InsertOk { transaction, move_to, replaced_tx, mut updates, state }) => {
+                self.all_transactions.unapplied_sender_info.remove(&sender_id);
                 // Interleave update processing and new-tx insertion so that live
                 // `BestTransactions` iterators always receive transactions in nonce order.
                 // Updates are already in nonce-ascending order, so we split them around
@@ -926,6 +929,13 @@ impl<T: TransactionOrdering> TxPool<T> {
                 Ok(res)
             }
             Err(err) => {
+                if self.all_transactions.tx_counter.contains_key(&sender_id) &&
+                    prev_sender_info.as_ref().is_none_or(|prev| {
+                        prev.state_nonce != on_chain_nonce || prev.balance != on_chain_balance
+                    })
+                {
+                    self.all_transactions.unapplied_sender_info.insert(sender_id);
+                }
                 // Update invalid transactions metric
                 self.metrics.invalid_transactions.increment(1);
                 match err {
@@ -1510,6 +1520,9 @@ pub(crate) struct AllTransactions<T: PoolTransaction> {
     /// account update discards them, so a validation result computed against older state cannot
     /// regress the tracked nonce.
     sender_info: FxHashMap<SenderId, SenderInfo>,
+    /// Senders whose stored [`SenderInfo`] changed during a rejected admission before existing
+    /// pooled transactions were re-evaluated against it.
+    unapplied_sender_info: FxHashSet<SenderId>,
     /// Tracks the number of transactions by sender that are currently in the pool.
     tx_counter: FxHashMap<SenderId, usize>,
     /// The current block number the pool keeps track of.
@@ -1573,6 +1586,11 @@ impl<T: PoolTransaction> AllTransactions<T> {
                 changed_senders.push(id.sender);
             }
         }
+        if !self.unapplied_sender_info.is_empty() {
+            changed_senders.extend(self.unapplied_sender_info.iter().copied());
+            changed_senders.sort_unstable();
+            changed_senders.dedup();
+        }
         (revoked, changed_senders)
     }
 
@@ -1628,6 +1646,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
             if *count == 1 {
                 entry.remove();
                 self.sender_info.remove(&sender);
+                self.unapplied_sender_info.remove(&sender);
                 self.metrics.all_transactions_by_all_senders.decrement(1.0);
                 return
             }
@@ -1706,6 +1725,10 @@ impl<T: PoolTransaction> AllTransactions<T> {
                     self.txs.range_mut(range),
                 );
             }
+        }
+
+        for sender in changed_accounts.keys() {
+            self.unapplied_sender_info.remove(sender);
         }
 
         updates
@@ -2563,6 +2586,7 @@ impl<T: PoolTransaction> Default for AllTransactions<T> {
             by_hash: Default::default(),
             txs: Default::default(),
             sender_info: Default::default(),
+            unapplied_sender_info: Default::default(),
             tx_counter: Default::default(),
             last_seen_block_number: Default::default(),
             last_seen_block_hash: Default::default(),
@@ -5504,6 +5528,58 @@ mod tests {
         assert!(followup.promoted.is_empty());
         assert!(followup.discarded.is_empty());
         assert_eq!(pool_snapshot(&narrowed), pool_snapshot(&full));
+    }
+
+    #[test]
+    fn refresh_sender_cost_overlay_applies_sender_balance_from_rejected_replacement() {
+        let overlay = Arc::new(HashCreditOverlay::default());
+        let mut pool = TxPool::new_with_sender_cost_overlay(
+            MockOrdering::default(),
+            PoolConfig::default(),
+            overlay,
+        );
+        let mut factory = MockTransactionFactory::default();
+        let sender = Address::with_last_byte(0x42);
+
+        let initial = factory.validated(
+            MockTransaction::eip1559()
+                .with_sender(sender)
+                .with_nonce(0)
+                .with_max_fee(200)
+                .with_priority_fee(200)
+                .with_gas_limit(21_000),
+        );
+        let initial_cost = *initial.cost();
+        let added = pool.add_transaction(initial.clone(), initial_cost, 0, None).unwrap();
+        assert!(added.as_pending().is_some());
+
+        // An underpriced replacement is rejected, but admission still updates `sender_info`
+        // with the lower balance snapshot.
+        let underpriced = factory.validated(
+            MockTransaction::eip1559()
+                .with_sender(sender)
+                .with_nonce(0)
+                .with_max_fee(100)
+                .with_priority_fee(100)
+                .with_gas_limit(21_000),
+        );
+        let err =
+            pool.add_transaction(underpriced, initial_cost - U256::from(1), 0, None).unwrap_err();
+        assert!(matches!(err.kind, PoolErrorKind::ReplacementUnderpriced));
+        assert_eq!(pool.pending_transactions().len(), 1);
+
+        // Even with no overlay credit changes, the next refresh must apply the stored lower
+        // balance and demote the no-longer-affordable pending transaction to queued.
+        let outcome = pool.refresh_sender_cost_overlay();
+        assert!(outcome.promoted.is_empty());
+        assert!(outcome.discarded.is_empty());
+        assert!(pool.pending_transactions().is_empty());
+        assert_eq!(pool.queued_transactions().len(), 1);
+        assert_eq!(*pool.queued_transactions()[0].hash(), *initial.hash());
+        pool.assert_invariants();
+
+        // Once applied, a follow-up refresh finds nothing left to re-evaluate.
+        assert_eq!(pool.all_transactions.refresh_sender_cost_overlay(), (vec![], vec![]));
     }
 
     /// Account state that the random-operation test treats as canonical for one sender.
