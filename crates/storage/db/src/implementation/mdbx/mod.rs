@@ -132,7 +132,16 @@ pub struct DatabaseArguments {
     /// environments). Choose `SafeNoSync` if performance is more important and occasional data
     /// loss is acceptable (e.g., testing or ephemeral data).
     sync_mode: SyncMode,
+    /// Whether read-write environments use MDBX `WRITEMAP`. If [None],
+    /// `DIESIS_MDBX_NO_WRITEMAP=true|false` decides and the default keeps `WRITEMAP` on.
+    ///
+    /// Without `WRITEMAP`, MDBX writes dirty pages with `pwrite` and syncs them on commit instead
+    /// of modifying a shared writable mapping. Durability follows [`Self::sync_mode`] either way.
+    write_map: Option<bool>,
 }
+
+/// Environment switch that opens read-write databases without MDBX `WRITEMAP` when `true`.
+pub const NO_WRITEMAP_ENV: &str = "DIESIS_MDBX_NO_WRITEMAP";
 
 impl Default for DatabaseArguments {
     fn default() -> Self {
@@ -156,6 +165,7 @@ impl DatabaseArguments {
             exclusive: None,
             max_readers: None,
             sync_mode: SyncMode::Durable,
+            write_map: None,
         }
     }
 
@@ -246,9 +256,35 @@ impl DatabaseArguments {
         self
     }
 
+    /// Sets whether read-write environments use MDBX `WRITEMAP`, overriding
+    /// `DIESIS_MDBX_NO_WRITEMAP`.
+    pub const fn with_write_map(mut self, write_map: Option<bool>) -> Self {
+        self.write_map = write_map;
+        self
+    }
+
+    /// Resolves the `WRITEMAP` setting from the explicit value or the environment.
+    fn resolve_write_map(&self) -> Result<bool, DatabaseError> {
+        match self.write_map {
+            Some(write_map) => Ok(write_map),
+            None => write_map_from_env(std::env::var(NO_WRITEMAP_ENV).ok().as_deref()),
+        }
+    }
+
     /// Returns the client version if any.
     pub const fn client_version(&self) -> &ClientVersion {
         &self.client_version
+    }
+}
+
+/// Parses the strict `true`/`false` value of [`NO_WRITEMAP_ENV`] into the `WRITEMAP` setting.
+fn write_map_from_env(value: Option<&str>) -> Result<bool, DatabaseError> {
+    match value {
+        None | Some("false") => Ok(true),
+        Some("true") => Ok(false),
+        Some(other) => Err(DatabaseError::Other(format!(
+            "{NO_WRITEMAP_ENV} must be `true` or `false`, got `{other}`"
+        ))),
     }
 }
 
@@ -468,8 +504,10 @@ impl DatabaseEnv {
         let mode = match kind {
             DatabaseEnvKind::RO => Mode::ReadOnly,
             DatabaseEnvKind::RW => {
-                // enable writemap mode in RW mode
-                inner_env.write_map();
+                // enable writemap mode in RW mode unless it is switched off
+                if args.resolve_write_map()? {
+                    inner_env.write_map();
+                }
                 if matches!(args.sync_mode, SyncMode::SafeNoSync | SyncMode::UtterlyNoSync) {
                     inner_env.set_sync_period(NON_DURABLE_SYNC_PERIOD);
                 }
@@ -790,6 +828,45 @@ mod tests {
                 .expect(ERROR_DB_CREATION);
         env.create_tables().expect(ERROR_TABLE_CREATION);
         env
+    }
+
+    #[test]
+    fn no_writemap_env_accepts_only_true_or_false() {
+        assert!(write_map_from_env(None).unwrap());
+        assert!(write_map_from_env(Some("false")).unwrap());
+        assert!(!write_map_from_env(Some("true")).unwrap());
+        for value in ["", "1", "TRUE"] {
+            assert!(write_map_from_env(Some(value)).is_err());
+        }
+    }
+
+    #[test]
+    fn database_without_writemap_writes_commits_and_reopens() {
+        let tempdir = tempfile::TempDir::new().expect(ERROR_TEMPDIR);
+        let args = || DatabaseArguments::test().with_write_map(Some(false));
+        let key = address!("0x1000000000000000000000000000000000000001");
+        let account = Account { nonce: 7, ..Default::default() };
+        let slot = StorageEntry { key: B256::with_last_byte(1), value: U256::from(9) };
+        {
+            let mut env = DatabaseEnv::open(tempdir.path(), DatabaseEnvKind::RW, args())
+                .expect(ERROR_DB_CREATION);
+            assert!(!env.is_write_map());
+            env.create_tables().expect(ERROR_TABLE_CREATION);
+            let tx = env.tx_mut().expect(ERROR_INIT_TX);
+            tx.put::<PlainAccountState>(key, account).expect(ERROR_PUT);
+            tx.put::<PlainStorageState>(key, slot).expect(ERROR_PUT);
+            tx.commit().expect(ERROR_COMMIT);
+
+            let tx = env.tx().expect(ERROR_INIT_TX);
+            assert_eq!(tx.get::<PlainAccountState>(key).expect(ERROR_GET), Some(account));
+        }
+
+        let env = DatabaseEnv::open(tempdir.path(), DatabaseEnvKind::RW, args())
+            .expect(ERROR_DB_CREATION);
+        let tx = env.tx().expect(ERROR_INIT_TX);
+        assert_eq!(tx.get::<PlainAccountState>(key).expect(ERROR_GET), Some(account));
+        let mut cursor = tx.cursor_dup_read::<PlainStorageState>().unwrap();
+        assert_eq!(cursor.seek_by_key_subkey(key, slot.key).unwrap(), Some(slot));
     }
 
     const ERROR_DB_CREATION: &str = "Not able to create the mdbx file.";
