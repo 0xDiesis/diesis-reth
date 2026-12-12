@@ -1949,6 +1949,83 @@ mod tests {
     }
 
     #[test]
+    fn pending_eviction_preserves_queued_transactions_until_gap_repair() {
+        let overlay = Arc::new(RecordingOverlay::default());
+        let pool = Pool::new_with_sender_cost_overlay(
+            MockTransactionValidator::default(),
+            MockOrdering::default(),
+            InMemoryBlobStore::default(),
+            PoolConfig { pending_limit: SubPoolLimit::new(4, usize::MAX), ..Default::default() },
+            overlay.clone(),
+        );
+        let inner = pool.inner();
+        let sender = Address::with_last_byte(1);
+        let outcome = |tx| TransactionValidationOutcome::Valid {
+            balance: U256::MAX,
+            state_nonce: 0,
+            bytecode_hash: None,
+            transaction: ValidTransaction::Valid(tx),
+            propagate: true,
+            authorities: None,
+        };
+        let transaction = |nonce: u8| {
+            MockTransaction::legacy()
+                .with_sender(sender)
+                .with_nonce(nonce.into())
+                .with_hash(B256::repeat_byte(nonce))
+                .with_gas_price(100)
+        };
+
+        // Nonces 2 and 3 arrived by RPC before the peer supplied nonce 1.
+        let head = transaction(0);
+        let queued = [transaction(2), transaction(3)];
+        let accepted =
+            inner.add_transactions(TransactionOrigin::Local, queued.clone().map(outcome));
+        assert!(accepted.iter().all(Result::is_ok));
+        let mut events = inner.add_transaction_event_listener(*queued[0].hash()).unwrap();
+        let inserted = inner.add_transactions(TransactionOrigin::External, [outcome(head.clone())]);
+        assert!(inserted[0].as_ref().unwrap().is_pending());
+        let competing = (2..=5).map(|id| {
+            outcome(
+                MockTransaction::legacy()
+                    .with_sender(Address::with_last_byte(id))
+                    .with_gas_price(200),
+            )
+        });
+        let admitted = inner.add_transactions(TransactionOrigin::External, competing);
+        assert!(admitted.iter().all(Result::is_ok));
+        assert!(!pool.contains(head.hash()));
+        assert_eq!(transaction_nonces(&inner.queued_transactions()), [2, 3]);
+        assert!(events.next().now_or_never().is_none());
+        assert_eq!(
+            overlay
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(event, _)| *event == "removed")
+                .copied()
+                .collect::<Vec<_>>(),
+            [("removed", *head.hash())]
+        );
+
+        // Make room and retry only the two missing nonces.
+        inner
+            .prune_transactions(inner.pending_transactions().iter().map(|tx| *tx.hash()).collect());
+        let mut listener = inner.add_pending_listener(TransactionListenerKind::PropagateOnly);
+        let repaired = inner
+            .add_transactions(TransactionOrigin::External, [head, transaction(1)].map(outcome));
+        assert!(repaired.iter().all(Result::is_ok));
+        assert_eq!(events.next().now_or_never(), Some(Some(TransactionEvent::Pending)));
+        assert!(inner.queued_transactions().is_empty());
+        let expected = (0..4).map(B256::repeat_byte).collect::<Vec<_>>();
+        assert_eq!(inner.best_transactions().map(|tx| *tx.hash()).collect::<Vec<_>>(), expected);
+        assert_eq!((0..4).map(|_| listener.try_recv().unwrap()).collect::<Vec<_>>(), expected);
+        assert_eq!(listener.try_recv(), Err(TryRecvError::Empty));
+        inner.get_pool_data().assert_invariants();
+    }
+
+    #[test]
     fn canonical_overlay_refresh_gates_admission_and_best_selection() {
         let overlay = Arc::new(RecordingOverlay::default());
         let entered = Arc::new(Barrier::new(2));

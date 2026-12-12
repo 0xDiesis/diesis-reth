@@ -130,7 +130,8 @@
 //! ## Pool Maintenance
 //!
 //! 1. **Block Updates**: Removes mined txs, updates accounts/fees, triggers movements
-//! 2. **Size Enforcement**: Discards worst transactions when limits exceeded
+//! 2. **Size Enforcement**: Evicting a pending non-blob transaction leaves later nonces in the
+//!    bounded queue until the gap closes. Blob transactions cannot have nonce gaps.
 //! 3. **Propagation**: External (always), Local (configurable), Private (never)
 //!
 //! ## Assumptions

@@ -1228,20 +1228,23 @@ impl<T: TransactionOrdering> TxPool<T> {
     /// Remove the transaction from the entire pool via its hash. This includes the total set of
     /// transactions and the subpool it currently resides in.
     ///
-    /// This treats the descendants as if this transaction is discarded and removing the transaction
-    /// reduces a nonce gap.
+    /// Removing a transaction without mining it opens a nonce gap for its descendants.
     fn remove_transaction_by_hash(
         &mut self,
         tx_hash: &B256,
     ) -> Option<Arc<ValidPoolTransaction<T::Transaction>>> {
         let (tx, pool) = self.all_transactions.remove_transaction_by_hash(tx_hash)?;
 
-        // After a tx is removed, its descendants must become parked due to the nonce gap
-        let mut updates = self.all_transactions.park_descendant_transactions(tx.id());
+        self.park_descendants(tx.id());
+        self.remove_from_subpool(pool, tx.id())
+    }
+
+    /// Park later nonces without releasing their reservations or reporting them as discarded.
+    fn park_descendants(&mut self, id: &TransactionId) {
+        let mut updates = self.all_transactions.park_descendant_transactions(id);
         #[expect(clippy::iter_with_drain, reason = "retain the scratch buffer allocation")]
         self.process_updates(updates.drain(..), &mut UpdateOutcome::default());
         self.all_transactions.update_buffer = updates;
-        self.remove_from_subpool(pool, tx.id())
     }
 
     /// This removes the transaction from the pool and advances any descendant state inside the
@@ -1359,6 +1362,35 @@ impl<T: TransactionOrdering> TxPool<T> {
         self.add_transaction_to_subpool(pool, transaction)
     }
 
+    /// Finish evicting a transaction already removed by its subpool's capacity check.
+    fn evict_transaction(
+        &mut self,
+        tx: Arc<ValidPoolTransaction<T::Transaction>>,
+        removed: &mut Vec<Arc<ValidPoolTransaction<T::Transaction>>>,
+    ) {
+        let id = *tx.id();
+        removed.push(tx);
+        if let Some((tx, SubPool::Pending)) = self.all_transactions.remove_transaction(&id) &&
+            !tx.is_eip4844()
+        {
+            // Pending truncation takes the highest nonce first. Only parked transactions can
+            // follow it. Avoid walking an already gapped queue on every retry of a cheap head.
+            // A basefee transaction must move to queued before fees can promote it again.
+            if self.basefee_pool.contains_sender(id.sender) ||
+                (self.queued_pool.contains_sender(id.sender) &&
+                    self.all_transactions
+                        .descendant_txs_exclusive(&id)
+                        .next()
+                        .is_some_and(|(_, next)| !next.state.has_nonce_gap()))
+            {
+                self.park_descendants(&id);
+            }
+        } else {
+            // Blobs cannot have gaps. Keep the existing eviction policy for parked pools.
+            self.remove_descendants(&id, removed);
+        }
+    }
+
     /// Ensures that the transactions in the sub-pools are within the given bounds.
     ///
     /// If the current size exceeds the given bounds, the worst transactions are evicted from the
@@ -1397,17 +1429,9 @@ impl<T: TransactionOrdering> TxPool<T> {
                         );
                         $this.metrics.$metric.increment(removed_from_subpool.len() as u64);
 
-                        // 2. remove all transactions from the total set
+                        // Enforce the queue limit last, including newly parked descendants.
                         for tx in removed_from_subpool {
-                            $this.all_transactions.remove_transaction(tx.id());
-
-                            let id = *tx.id();
-
-                            // keep track of removed transaction
-                            removed.push(tx);
-
-                            // 3. remove all its descendants from the entire pool
-                            $this.remove_descendants(&id, &mut $removed);
+                            $this.evict_transaction(tx, &mut $removed);
                         }
                     }
 
@@ -2027,22 +2051,9 @@ impl<T: PoolTransaction> AllTransactions<T> {
     ) -> Vec<PoolUpdate> {
         let mut updates = std::mem::take(&mut self.update_buffer);
 
-        for (id, tx) in self.descendant_txs_mut(tx_id) {
-            let current_pool = tx.subpool;
-
+        for (_, tx) in self.descendant_txs_mut(tx_id) {
             tx.state.remove(TxState::NO_NONCE_GAPS);
-
-            // update the pool based on the state.
-            tx.subpool = tx.state.into();
-
-            // check if anything changed.
-            if current_pool != tx.subpool {
-                updates.push(PoolUpdate {
-                    id: *id,
-                    current: current_pool,
-                    destination: tx.subpool.into(),
-                })
-            }
+            Self::record_subpool_update(&mut updates, tx);
         }
 
         updates
@@ -4967,6 +4978,183 @@ mod tests {
         // truncate the pool, it should remove at least one transaction
         let removed = pool.discard_worst();
         assert_eq!(removed.len(), 1);
+    }
+
+    #[test]
+    fn pending_eviction_recovers_full_batch_without_resubmitting_queued_nonces() {
+        const SENDERS: u8 = 64;
+        const CAPACITY: usize = SENDERS as usize * 16;
+        const QUEUED: usize = SENDERS as usize * 14;
+        const BYTES: usize = 320;
+        for pending_limit in [
+            SubPoolLimit::new(CAPACITY, usize::MAX),
+            SubPoolLimit::new(usize::MAX, CAPACITY * BYTES),
+        ] {
+            let queued_limit = SubPoolLimit::new(QUEUED, QUEUED * BYTES);
+            let config = PoolConfig { pending_limit, queued_limit, ..Default::default() };
+            let mut pool = TxPool::new(MockOrdering::default(), config);
+            let mut f = MockTransactionFactory::default();
+            let transaction = |sender, nonce, price| {
+                let mut tx = MockTransaction::legacy()
+                    .with_sender(sender)
+                    .with_nonce(nonce)
+                    .with_gas_price(price);
+                tx.set_size(BYTES);
+                tx
+            };
+            for id in 0..SENDERS {
+                let sender = Address::with_last_byte(id);
+                let head = f.validated(transaction(sender, 0, 100));
+                pool.add_transaction(head, U256::MAX, 0, None).unwrap();
+                for nonce in 2..16 {
+                    let tx = f.validated_with_origin(
+                        TransactionOrigin::Local,
+                        transaction(sender, nonce, 100),
+                    );
+                    pool.add_transaction(tx, U256::MAX, 0, None).unwrap();
+                }
+            }
+            assert_eq!(pool.size().queued, QUEUED);
+
+            // Higher-priced transactions fill the pending pool and displace all 64 heads.
+            let mut competing = Vec::new();
+            for id in 1..=CAPACITY {
+                let sender = Address::from_word(B256::from(U256::from(256 + id)));
+                let tx = f.validated(transaction(sender, 0, 200));
+                competing.push(*tx.hash());
+                pool.add_transaction(tx, U256::MAX, 0, None).unwrap();
+            }
+            let evicted = pool.discard_worst();
+            let retained = pool.size().queued;
+            assert_eq!(pool.size().pending, CAPACITY);
+            pool.assert_invariants();
+            pool.prune_transactions(competing);
+            assert_eq!(pool.best_transactions().count(), 0);
+
+            // Only supply the missing nonces, leaving all later signed transactions untouched.
+            for id in 0..SENDERS {
+                for nonce in 0..2 {
+                    let tx = f.validated(transaction(Address::with_last_byte(id), nonce, 100));
+                    pool.add_transaction(tx, U256::MAX, 0, None).unwrap();
+                }
+            }
+            assert_eq!((retained, pool.best_transactions().count()), (QUEUED, CAPACITY));
+            assert_eq!(evicted.len(), usize::from(SENDERS));
+            assert!(pool.discard_worst().is_empty());
+            pool.assert_invariants();
+        }
+    }
+
+    #[test]
+    fn pending_eviction_blocks_fee_promotion_until_the_missing_nonce_is_mined() {
+        let config = PoolConfig {
+            pending_limit: SubPoolLimit::new(2, usize::MAX),
+            max_account_slots: 3,
+            ..Default::default()
+        };
+        let mut pool = TxPool::new(MockOrdering::default(), config);
+        pool.update_basefee(50, |_| {});
+        let mut f = MockTransactionFactory::default();
+        let head = MockTransaction::legacy().with_gas_price(100);
+        let blocked = head.next().with_gas_price(20);
+        let tail = blocked.next().with_gas_price(100);
+        let sender = f.tx_id(&head).sender;
+        for tx in [head.clone(), blocked.clone(), tail.clone()] {
+            pool.add_transaction(f.validated(tx), U256::MAX, 0, None).unwrap();
+        }
+        assert_eq!((pool.size().basefee, pool.size().queued), (1, 1));
+        let competing = [200, 300].map(|price| {
+            let tx = f.validated(MockTransaction::legacy().with_gas_price(price));
+            let hash = *tx.hash();
+            pool.add_transaction(tx, U256::MAX, 0, None).unwrap();
+            hash
+        });
+        let evicted = pool.discard_worst();
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].hash(), head.hash());
+        assert_eq!((pool.size().basefee, pool.size().queued), (0, 2));
+        pool.prune_transactions(competing.to_vec());
+        pool.update_basefee(10, |_| panic!("fee drop cannot close the nonce gap"));
+        assert_eq!(pool.best_transactions().count(), 0);
+
+        // Retained nonces still count against the sender's limit.
+        let extra = tail.next();
+        pool.add_transaction(f.validated(extra.clone()), U256::MAX, 0, None).unwrap();
+        let err = pool.add_transaction(f.validated(extra.next()), U256::MAX, 0, None).unwrap_err();
+        assert!(matches!(err.kind, PoolErrorKind::SpammerExceededCapacity(_)));
+        let cheap = f.validated(blocked.clone().rng_hash());
+        let err = pool.add_transaction(cheap, U256::MAX, 0, None).unwrap_err();
+        assert!(matches!(err.kind, PoolErrorKind::ReplacementUnderpriced));
+        let bumped = blocked.clone().rng_hash().with_gas_price(30);
+        pool.add_transaction(f.validated(bumped.clone()), U256::MAX, 0, None).unwrap();
+        assert!(pool.get(blocked.hash()).is_none());
+        assert_eq!(pool.best_transactions().count(), 0);
+        pool.remove_transactions(vec![*extra.hash()]);
+
+        // Another validator included nonce zero. Recheck both transactions against that state.
+        pool.update_accounts(HashMap::from_iter([(
+            sender,
+            SenderInfo { state_nonce: 1, balance: U256::MAX },
+        )]));
+        assert_eq!(
+            pool.best_transactions().map(|tx| *tx.hash()).collect::<Vec<_>>(),
+            [*bumped.hash(), *tail.hash()]
+        );
+        pool.assert_invariants();
+    }
+
+    #[test]
+    fn pending_eviction_still_enforces_queue_capacity() {
+        for queued_limit in [SubPoolLimit::new(1, usize::MAX), SubPoolLimit::new(2, 320)] {
+            let config = PoolConfig {
+                pending_limit: SubPoolLimit::new(1, usize::MAX),
+                queued_limit,
+                ..Default::default()
+            };
+            let mut pool = TxPool::new(MockOrdering::default(), config);
+            pool.update_basefee(50, |_| {});
+            let mut f = MockTransactionFactory::default();
+            let mut head = MockTransaction::legacy().with_gas_price(100);
+            head.set_size(320);
+            let blocked = head.next().with_gas_price(20);
+            let tail = blocked.next();
+            let other = MockTransaction::legacy().with_gas_price(200);
+            for tx in [head.clone(), blocked.clone(), tail.clone(), other] {
+                pool.add_transaction(f.validated(tx), U256::MAX, 0, None).unwrap();
+            }
+            let evicted = pool.discard_worst();
+            assert_eq!(
+                evicted.iter().map(|tx| *tx.hash()).collect::<Vec<_>>(),
+                [*head.hash(), *tail.hash()]
+            );
+            assert!(pool.get(blocked.hash()).is_some());
+            assert_eq!((pool.size().pending, pool.size().queued), (1, 1));
+            assert!(!pool.is_exceeded());
+            pool.assert_invariants();
+        }
+    }
+
+    #[test]
+    fn pending_eviction_does_not_keep_gapped_blobs() {
+        let config =
+            PoolConfig { pending_limit: SubPoolLimit::new(1, usize::MAX), ..Default::default() };
+        let mut pool = TxPool::new(MockOrdering::default(), config);
+        pool.update_basefee(50, |_| {});
+        let mut f = MockTransactionFactory::default();
+        let head = MockTransaction::eip4844().with_gas_price(100);
+        let blocked = head.next().with_gas_price(20);
+        let other = MockTransaction::legacy().with_gas_price(200);
+        for tx in [head.clone(), blocked.clone(), other] {
+            pool.add_transaction(f.validated(tx), U256::MAX, 0, None).unwrap();
+        }
+        assert_eq!(pool.size().blob, 1);
+        let evicted = pool.discard_worst();
+        assert_eq!(
+            evicted.iter().map(|tx| *tx.hash()).collect::<Vec<_>>(),
+            [*head.hash(), *blocked.hash()]
+        );
+        assert_eq!(pool.len(), 1);
+        pool.assert_invariants();
     }
 
     #[test]
